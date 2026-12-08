@@ -12,11 +12,6 @@ on:
           - debug
           - release
           - both
-      include_lsfg:
-        description: Include LSFG frame-generation code
-        type: boolean
-        required: true
-        default: false
 
 permissions:
   contents: read
@@ -64,19 +59,17 @@ jobs:
         working-directory: android/totkrecompandroid
         env:
           BUILD_TYPE: ${{ inputs.build_type }}
-          INCLUDE_LSFG: ${{ inputs.include_lsfg }}
         run: |
           chmod +x gradlew
-          LSFG_ARG="-PtotkLsfg=${INCLUDE_LSFG}"
           case "$BUILD_TYPE" in
             debug)
-              ./gradlew --no-daemon assembleDebug "$LSFG_ARG"
+              ./gradlew --no-daemon assembleDebug -PtotkLsfg=false
               ;;
             release)
-              ./gradlew --no-daemon assembleRelease "$LSFG_ARG"
+              ./gradlew --no-daemon assembleRelease -PtotkLsfg=false
               ;;
             both)
-              ./gradlew --no-daemon assembleDebug assembleRelease "$LSFG_ARG"
+              ./gradlew --no-daemon assembleDebug assembleRelease -PtotkLsfg=false
               ;;
             *)
               echo "Unsupported build type: $BUILD_TYPE" >&2
