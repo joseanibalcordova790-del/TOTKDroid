@@ -554,7 +554,7 @@ void launcher_restart_app(void) {
     settings_save();
     android_call("restartApp");
 }
-#ifdef TOTK_LSFG
+ #ifdef TOTK_LSFG
 // Video > Frame generation > Import Lossless.dll
 extern "C" void vk_fg_dll_imported(void);
 static std::string g_lsfg_msg;
@@ -569,29 +569,39 @@ std::string launcher_lsfg_import_msg(void) {
     pthread_mutex_unlock(&g_lock);
     return m;
 }
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_totkrecompandroid_TOTKRecompAndroidActivity_nativeLsfgImported(
+    JNIEnv *env, jclass, jint result, jstring detail) {
+    const char *t = env->GetStringUTFChars(detail, NULL);
+    std::string d = t ? t : "";
+    if (t) env->ReleaseStringUTFChars(detail, t);
+
+    char msg[700];
+    if (result == 0)
+        snprintf(msg, sizeof msg, tr("Lossless.dll imported: %s"), d.c_str());
+    else if (result == 1)
+        msg[0] = 0;
+    else
+        snprintf(msg, sizeof msg, tr("That didn't work: %s"), d.c_str());
+
+    fprintf(stderr, "[lsfg] import: %s\n",
+            result == 0 ? d.c_str() : result == 1 ? "cancelled" : msg);
+
+    if (result == 0)
+        vk_fg_dll_imported();
+
+    pthread_mutex_lock(&g_lock);
+    g_lsfg_msg = msg;
+    pthread_mutex_unlock(&g_lock);
+}
 #else
 void launcher_pick_lsfg_dll(void) {}
 
 std::string launcher_lsfg_import_msg(void) {
     return "Frame generation is not included in this build";
 }
-#endif
-
-extern "C" JNIEXPORT void JNICALL Java_com_totkrecompandroid_TOTKRecompAndroidActivity_nativeLsfgImported(JNIEnv *env, jclass,
-                                                                                                        jint result, jstring detail) {
-    const char *t = env->GetStringUTFChars(detail, NULL);
-    std::string d = t ? t : "";
-    if (t) env->ReleaseStringUTFChars(detail, t);
-    char msg[700];
-    if (result == 0) snprintf(msg, sizeof msg, tr("Lossless.dll imported: %s"), d.c_str());
-    else if (result == 1) msg[0] = 0;
-    else snprintf(msg, sizeof msg, tr("That didn't work: %s"), d.c_str());
-    fprintf(stderr, "[lsfg] import: %s\n", result == 0 ? d.c_str() : result == 1 ? "cancelled" : msg);
-    if (result == 0) vk_fg_dll_imported();
-    pthread_mutex_lock(&g_lock);
-    g_lsfg_msg = msg;
-    pthread_mutex_unlock(&g_lock);
-}
+#endif     
 
 static void android_call_int(const char *method, int v) {  // (one int argument)
     JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
