@@ -42,11 +42,14 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
+      - name: Accept Android licenses
+        run: yes | sdkmanager --licenses >/dev/null 2>&1 || true
+
       - name: Install pinned Android build tools
         run: |
-          sdkmanager "platforms;android-36"
-          sdkmanager "ndk;30.0.16248370"
-          sdkmanager "cmake;3.30.4"
+          sdkmanager --install "platforms;android-36"
+          sdkmanager --install "ndk;30.0.16248370"
+          sdkmanager --install "cmake;3.30.4"
           sudo apt-get update
           sudo apt-get install -y ninja-build
 
@@ -86,3 +89,6 @@ jobs:
             android/totkrecompandroid/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
           retention-days: 14
+  
+          
+          
