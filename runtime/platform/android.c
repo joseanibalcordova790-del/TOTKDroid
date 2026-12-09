@@ -906,6 +906,106 @@ void plat_device_stats(PlatDeviceStats *out) {
     }
 }
 
+// ---- detailed system usage appended to the periodic [vk] log line
+#define PD_MAXT 256
+static struct { int tid; uint64_t ticks; } g_pd_prev[PD_MAXT];
+static int g_pd_nprev;
+
+const char *plat_perf_detail(void) {
+    static char out[640];
+    static uint64_t last_ns, pt[16], pi[16];
+    find_sources();
+    uint64_t ns = plat_now_ns();
+    double dt = last_ns && ns > last_ns ? (ns - last_ns) / 1e9 : 0;
+    last_ns = ns;
+    int o = 0;
+    out[0] = 0;
+#define ADD(...) do { if (o < (int)sizeof out) o += snprintf(out + o, sizeof out - o, __VA_ARGS__); } while (0)
+    FILE *f = fopen("/proc/stat", "re");
+    if (f) {
+        char line[256];
+        int nc = 0;
+        ADD(" cpu%%=[");
+        while (fgets(line, sizeof line, f)) {
+            int c;
+            unsigned long long u, n, s, i, w, q, sq, st;
+            if (strncmp(line, "cpu", 3) || line[3] < '0' || line[3] > '9') continue;
+            if (sscanf(line + 3, "%d %llu %llu %llu %llu %llu %llu %llu %llu", &c, &u, &n, &s, &i, &w, &q, &sq, &st) != 9 || c >= 16) continue;
+            uint64_t tot = u + n + s + i + w + q + sq + st, idle = i + w;
+            if (dt > 0 && tot > pt[c]) ADD("%s%d", nc ? " " : "", (int)(100.0 * ((tot - pt[c]) - (idle - pi[c])) / (tot - pt[c])));
+            else ADD("%s-", nc ? " " : "");
+            pt[c] = tot, pi[c] = idle, nc++;
+        }
+        fclose(f);
+        ADD("]");
+        if (!nc) { o = 0; out[0] = 0; ADD(" cpu%%=n/a"); }
+    } else ADD(" cpu%%=n/a");
+    ADD(" mhz=[");
+    for (int i = 0; i < g_npolicy; i++) ADD("%s%u", i ? " " : "", (unsigned)(read_u64(g_policy[i]) / 1000));
+    ADD("]");
+    if (g_tzone[0]) ADD(" temp=%.0fC", read_u64(g_tzone) / 1000.0);
+    unsigned rss = 0, avail = 0, total = 0;
+    if ((f = fopen("/proc/self/status", "re"))) {
+        char line[256];
+        while (fgets(line, sizeof line, f)) if (!strncmp(line, "VmRSS:", 6)) rss = (unsigned)(atoll(line + 6) / 1024);
+        fclose(f);
+    }
+    if ((f = fopen("/proc/meminfo", "re"))) {
+        char line[256];
+        while (fgets(line, sizeof line, f)) {
+            if (!strncmp(line, "MemTotal:", 9)) total = (unsigned)(atoll(line + 9) / 1024);
+            else if (!strncmp(line, "MemAvailable:", 13)) avail = (unsigned)(atoll(line + 13) / 1024);
+        }
+        fclose(f);
+    }
+    ADD(" ram=%uMB avail=%u/%uMB", rss, avail, total);
+    // busiest threads of this process (share of one core)
+    static struct { char name[16]; float pct; } top[4];
+    memset(top, 0, sizeof top);
+    struct { int tid; uint64_t ticks; } cur[PD_MAXT];
+    int ncur = 0;
+    long hz = sysconf(_SC_CLK_TCK);
+    DIR *d = opendir("/proc/self/task");
+    if (d) {
+        for (struct dirent *e; (e = readdir(d)) && ncur < PD_MAXT;) {
+            int tid = atoi(e->d_name);
+            if (tid <= 0) continue;
+            char path[64], buf[512] = {0};
+            snprintf(path, sizeof path, "/proc/self/task/%d/stat", tid);
+            int fd = open(path, O_RDONLY | O_CLOEXEC);
+            if (fd < 0) continue;
+            ssize_t r = read(fd, buf, sizeof buf - 1);
+            close(fd);
+            char *lp = r > 0 ? strchr(buf, '(') : NULL, *rp = r > 0 ? strrchr(buf, ')') : NULL;
+            unsigned long long ut = 0, st = 0;
+            if (!lp || !rp || sscanf(rp + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &ut, &st) != 2) continue;
+            uint64_t ticks = ut + st;
+            cur[ncur].tid = tid, cur[ncur].ticks = ticks, ncur++;
+            for (int k = 0; k < g_pd_nprev && dt > 0 && hz > 0; k++) {
+                if (g_pd_prev[k].tid != tid) continue;
+                float pct = (float)((double)(ticks - g_pd_prev[k].ticks) / hz / dt * 100.0);
+                for (int t = 0; t < 4; t++) {
+                    if (pct <= top[t].pct) continue;
+                    memmove(&top[t + 1], &top[t], (3 - t) * sizeof top[0]);
+                    size_t L = (size_t)(rp - lp - 1);
+                    if (L > 15) L = 15;
+                    memcpy(top[t].name, lp + 1, L), top[t].name[L] = 0, top[t].pct = pct;
+                    break;
+                }
+                break;
+            }
+        }
+        closedir(d);
+    }
+    memcpy(g_pd_prev, cur, ncur * sizeof cur[0]);
+    g_pd_nprev = ncur;
+    ADD(" top=[");
+    for (int t = 0; t < 4 && top[t].pct >= 1; t++) ADD("%s%s:%.0f", t ? " " : "", top[t].name, top[t].pct);
+    ADD("]");
+#undef ADD
+    return out;
+}
+
 // ---- ADPF (Android Dynamic Performance Framework, API 33+): the presenting thread's work per frame against its
 // target. Android's governor otherwise keeps a thread that works ~65% of each 60 fps frame on a middling clock (or
 // core), and a frame with more of the game's work than usual (2-3x in places) overran: the overworld fell back to its
