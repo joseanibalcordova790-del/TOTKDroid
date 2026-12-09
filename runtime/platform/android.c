@@ -831,6 +831,7 @@ static uint64_t read_u64(const char *path) {
 static char g_policy[8][96];
 static int g_npolicy = -1;
 static char g_tzone[96];  // a readable SoC / CPU temperature (most aren't readable by apps)
+static char g_btemp[96];  // fallback: battery temperature (tenths of a degree C)
 
 static void find_sources(void) {
     if (g_npolicy >= 0) return;
@@ -863,7 +864,12 @@ static void find_sources(void) {
         int score = strstr(type, "cpu") ? 3 : strstr(type, "soc") || strstr(type, "aoss") ? 2 : 1;
         if (score > best) { best = score; snprintf(g_tzone, sizeof g_tzone, "%s", path); }
     }
-    fprintf(stderr, "[perf] %d CPU clusters, temperature from %s\n", g_npolicy, g_tzone[0] ? g_tzone : "(none readable)");
+    if (!g_tzone[0]) {
+        const char *bp = "/sys/class/power_supply/battery/temp";
+        uint64_t bv = read_u64(bp);
+        if (bv > 0 && bv < 1000) snprintf(g_btemp, sizeof g_btemp, "%s", bp);
+    }
+    fprintf(stderr, "[perf] %d CPU clusters, temperature from %s\n", g_npolicy, g_tzone[0] ? g_tzone : g_btemp[0] ? g_btemp : "(none readable)");
 }
 
 void plat_device_stats(PlatDeviceStats *out) {
@@ -938,12 +944,16 @@ const char *plat_perf_detail(void) {
         }
         fclose(f);
         ADD("]");
-        if (!nc) { o = 0; out[0] = 0; ADD(" cpu%%=n/a"); }
-    } else ADD(" cpu%%=n/a");
+        if (!nc) { o = 0; out[0] = 0; }
+    }
     ADD(" mhz=[");
-    for (int i = 0; i < g_npolicy; i++) ADD("%s%u", i ? " " : "", (unsigned)(read_u64(g_policy[i]) / 1000));
+    for (int i = 0; i < g_npolicy; i++) {
+        const char *pn = strstr(g_policy[i], "policy");
+        ADD("%sp%d:%u", i ? " " : "", pn ? atoi(pn + 6) : i, (unsigned)(read_u64(g_policy[i]) / 1000));
+    }
     ADD("]");
     if (g_tzone[0]) ADD(" temp=%.0fC", read_u64(g_tzone) / 1000.0);
+    else if (g_btemp[0]) ADD(" batt=%.1fC", read_u64(g_btemp) / 10.0);
     unsigned rss = 0, avail = 0, total = 0;
     if ((f = fopen("/proc/self/status", "re"))) {
         char line[256];
@@ -965,6 +975,8 @@ const char *plat_perf_detail(void) {
     struct { int tid; uint64_t ticks; } cur[PD_MAXT];
     int ncur = 0;
     long hz = sysconf(_SC_CLK_TCK);
+    int self_tid = (int)gettid();
+    double sum_pct = 0;
     DIR *d = opendir("/proc/self/task");
     if (d) {
         for (struct dirent *e; (e = readdir(d)) && ncur < PD_MAXT;) {
@@ -984,12 +996,14 @@ const char *plat_perf_detail(void) {
             for (int k = 0; k < g_pd_nprev && dt > 0 && hz > 0; k++) {
                 if (g_pd_prev[k].tid != tid) continue;
                 float pct = (float)((double)(ticks - g_pd_prev[k].ticks) / hz / dt * 100.0);
+                sum_pct += pct;
                 for (int t = 0; t < 4; t++) {
                     if (pct <= top[t].pct) continue;
                     memmove(&top[t + 1], &top[t], (3 - t) * sizeof top[0]);
                     size_t L = (size_t)(rp - lp - 1);
                     if (L > 15) L = 15;
                     memcpy(top[t].name, lp + 1, L), top[t].name[L] = 0, top[t].pct = pct;
+                    if (tid == self_tid) { size_t nl = strlen(top[t].name); if (nl > 14) nl = 14; top[t].name[nl] = '*'; top[t].name[nl + 1] = 0; }
                     break;
                 }
                 break;
@@ -1002,6 +1016,7 @@ const char *plat_perf_detail(void) {
     ADD(" top=[");
     for (int t = 0; t < 4 && top[t].pct >= 1; t++) ADD("%s%s:%.0f", t ? " " : "", top[t].name, top[t].pct);
     ADD("]");
+    if (dt > 0) ADD(" proc=%.0f%%", sum_pct);  // process CPU, in % of ONE core (sum of all its threads)
 #undef ADD
     return out;
 }
