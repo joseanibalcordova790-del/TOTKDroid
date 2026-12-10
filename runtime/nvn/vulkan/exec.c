@@ -1,3 +1,4 @@
+#include <time.h>
 // Executes recorded NVN command lists with Vulkan (port of renderer.m; same structure, same behaviour).
 #include <SDL3/SDL_cpuinfo.h>
 #include "writeback_policy.h"
@@ -68,6 +69,7 @@ static uint64_t prof_exec, prof_draw, prof_sets, prof_vtx, prof_submit, prof_pre
 static VkQueryPool prof_qp;
 static uint64_t prof_op_ns[CMD_COUNT], prof_op_t;  // (LARECOMP_VK_PROF) render-thread time by command id (exec_list), and when the current one began
 static int prof_op_last = -1;
+static uint64_t prof_exec_cpu_ns;  // (LARECOMP_VK_PROF) CPU time of the exec thread inside backend_execute
 static uint64_t cum_exec, cum_wait, cum_draws, cum_submits;  // (profiling) never reset: hitch log
 #ifdef __ANDROID__
 uint64_t vk_cum_wait_ns(void) { return cum_wait; }  // (the performance overlay: time spent waiting on the GPU)
@@ -2451,7 +2453,7 @@ const char *renderer_stats(void) {
         prof_dsw = prof_cbuf = prof_gcopy = prof_set_hits = prof_set_miss = stat_gc_memo_hits = 0;
         prof_set_tex = prof_set_def = prof_set_hash = 0;
         n = strlen(stats_text);
-        snprintf(stats_text + n, sizeof stats_text - n, " | ops ms:");
+        snprintf(stats_text + n, sizeof stats_text - n, " | exec cpu %.0f ms | ops ms:", prof_exec_cpu_ns / 1e6); prof_exec_cpu_ns = 0;
         for (int i = 0; i < CMD_COUNT; i++)
             if (prof_op_ns[i] >= 2000000) { n = strlen(stats_text); snprintf(stats_text + n, sizeof stats_text - n, " %d:%.0f", i, prof_op_ns[i] / 1e6); }
         memset(prof_op_ns, 0, sizeof prof_op_ns);
@@ -12468,7 +12470,9 @@ void backend_execute(uint64_t handle) {
     if (log_lists < 0) log_lists = getenv("LARECOMP_LOG_LISTS") != NULL;
     uint64_t ll_d = stat_draws, ll_p = stat_passes, ll_t = log_lists ? plat_now_ns() : 0;
     prof_op_last = -1;
+    struct timespec tc0_; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &tc0_);
     exec_list(handle, 0);
+    { struct timespec tc1_; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &tc1_); prof_exec_cpu_ns += (uint64_t)(tc1_.tv_sec - tc0_.tv_sec) * 1000000000ull + (uint64_t)(tc1_.tv_nsec - tc0_.tv_nsec); }
     if (prof && prof_op_last >= 0) prof_op_ns[prof_op_last] += SDL_GetTicksNS() - prof_op_t;
     prof_op_last = -1;
     if (log_lists && renderer_present_count() % 120 == 0)
