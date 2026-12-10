@@ -36,6 +36,7 @@ android {
                 // APK GPL-3.0-or-later (NOTICE.md); -PtotkLsfg=false builds without it
                 val lsfg = providers.gradleProperty("totkLsfg").getOrElse("true") != "false"
                 arguments += "-DTOTK_LSFG=${if (lsfg) "ON" else "OFF"}"
+                arguments += "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,--strip-debug"
             }
         }
     }
@@ -64,6 +65,7 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true  // adrenotools loads its hooks from nativeLibraryDir
+            keepDebugSymbols += "**/*.so"
             pickFirsts += listOf("**/libSDL3.so", "**/libshaderc_shared.so", "**/libavcodec.so", "**/libavformat.so",
                                  "**/libavutil.so", "**/libswscale.so", "**/libswresample.so")
         }
