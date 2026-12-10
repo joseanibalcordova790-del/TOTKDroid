@@ -12435,7 +12435,7 @@ static void exec_list(uint64_t handle, int depth) {
                         (unsigned long long)r->x[2], h0 == h1 ? "unchanged" : "CHANGED");
                 }
             }
-            renderer_flush();
+            if (!getenv("LARECOMP_BUFCOPY_NOFLUSH")) renderer_flush();
             memmove((void *)(uintptr_t)r->x[1], (void *)(uintptr_t)r->x[0], r->x[2]);
             break;
         default: break;
