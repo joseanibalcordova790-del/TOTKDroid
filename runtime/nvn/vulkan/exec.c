@@ -66,6 +66,8 @@ static uint64_t stat_gc_memo_hits;  // (gcopy_prepare: tables reused from the dr
 static uint64_t prof_set_tex, prof_set_def, prof_set_hash;  // (sets: stage_set's texture lookups, deferred bindings, hash + cache)
 static uint64_t prof_exec, prof_draw, prof_sets, prof_vtx, prof_submit, prof_pre, prof_key, prof_dyn, prof_tex, prof_up, prof_gpu;
 static VkQueryPool prof_qp;
+static uint64_t prof_op_ns[CMD_COUNT], prof_op_t;  // (LARECOMP_VK_PROF) render-thread time by command id (exec_list), and when the current one began
+static int prof_op_last = -1;
 static uint64_t cum_exec, cum_wait, cum_draws, cum_submits;  // (profiling) never reset: hitch log
 #ifdef __ANDROID__
 uint64_t vk_cum_wait_ns(void) { return cum_wait; }  // (the performance overlay: time spent waiting on the GPU)
@@ -2448,6 +2450,11 @@ const char *renderer_stats(void) {
                  (unsigned long long)prof_set_miss);
         prof_dsw = prof_cbuf = prof_gcopy = prof_set_hits = prof_set_miss = stat_gc_memo_hits = 0;
         prof_set_tex = prof_set_def = prof_set_hash = 0;
+        n = strlen(stats_text);
+        snprintf(stats_text + n, sizeof stats_text - n, " | ops ms:");
+        for (int i = 0; i < CMD_COUNT; i++)
+            if (prof_op_ns[i] >= 2000000) { n = strlen(stats_text); snprintf(stats_text + n, sizeof stats_text - n, " %d:%.0f", i, prof_op_ns[i] / 1e6); }
+        memset(prof_op_ns, 0, sizeof prof_op_ns);
         extern uint64_t prof_tex_checks, prof_tex_samples, prof_tex_full, prof_tex_full_bytes, prof_tex_dyn, prof_tex_same_bytes,
             prof_tex_snap_bytes, prof_tex_calm_bytes;
         n = strlen(stats_text);
@@ -12052,6 +12059,12 @@ static void exec_list(uint64_t handle, int depth) {
         CmdRec *r = (CmdRec *)(uintptr_t)p;
         void *x = r->extra;
         g_cur_rec = r;
+        if (prof) {  // (time since the last command began goes to that command)
+            uint64_t now_ = SDL_GetTicksNS();
+            if (prof_op_last >= 0) prof_op_ns[prof_op_last] += now_ - prof_op_t;
+            prof_op_t = now_;
+            prof_op_last = r->op < CMD_COUNT ? (int)r->op : -1;
+        }
         if (nlclear && r->op != CMD_CLEAR_COLOR && r->op != CMD_CLEAR_DEPTH_STENCIL) nlclear = 0;  // (begin_pass's, used up)
         if (r->op < CMD_COUNT) op_counts[r->op]++;
         if (render_off && (r->op == CMD_DRAW_ARRAYS || r->op == CMD_DRAW_ELEMENTS || r->op == CMD_DRAW_ARRAYS_INDIRECT ||
@@ -12454,7 +12467,10 @@ void backend_execute(uint64_t handle) {
     static int log_lists = -1;  // LARECOMP_LOG_LISTS=1: the command lists of one frame in 120 (draws, passes, time)
     if (log_lists < 0) log_lists = getenv("LARECOMP_LOG_LISTS") != NULL;
     uint64_t ll_d = stat_draws, ll_p = stat_passes, ll_t = log_lists ? plat_now_ns() : 0;
+    prof_op_last = -1;
     exec_list(handle, 0);
+    if (prof && prof_op_last >= 0) prof_op_ns[prof_op_last] += SDL_GetTicksNS() - prof_op_t;
+    prof_op_last = -1;
     if (log_lists && renderer_present_count() % 120 == 0)
         LOG("[lists] frame %llu: list %llx %llu draws %llu passes %.2f ms\n", (unsigned long long)renderer_present_count(),
             (unsigned long long)handle, (unsigned long long)(stat_draws - ll_d), (unsigned long long)(stat_passes - ll_p),
