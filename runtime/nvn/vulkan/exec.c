@@ -66,6 +66,34 @@ static uint64_t prof_gcopy;  // (sets: copy mode's global memory tables - gcopy_
 static uint64_t stat_gc_memo_hits;  // (gcopy_prepare: tables reused from the draw before)
 static uint64_t prof_set_tex, prof_set_def, prof_set_hash;  // (sets: stage_set's texture lookups, deferred bindings, hash + cache)
 static uint64_t prof_exec, prof_draw, prof_sets, prof_vtx, prof_submit, prof_pre, prof_key, prof_dyn, prof_tex, prof_up, prof_gpu;
+// LARECOMP_VK_PROF: draws per (fragment shader, first color target size, depth) in a stats window - where the draws come from
+static struct { uint64_t fs; uint32_t w, h, n; uint8_t nc, dp; } prof_dh[256];
+static int prof_ndh;
+static void prof_dh_note(uint64_t fs, int nc, uint32_t w, uint32_t h, int dp) {
+    for (int i = 0; i < prof_ndh; i++)
+        if (prof_dh[i].fs == fs && prof_dh[i].w == w && prof_dh[i].h == h && prof_dh[i].nc == nc && prof_dh[i].dp == dp) { prof_dh[i].n++; return; }
+    if (prof_ndh < 256) {
+        prof_dh[prof_ndh].fs = fs; prof_dh[prof_ndh].w = w; prof_dh[prof_ndh].h = h;
+        prof_dh[prof_ndh].nc = (uint8_t)nc; prof_dh[prof_ndh].dp = (uint8_t)dp; prof_dh[prof_ndh].n = 1;
+        prof_ndh++;
+    }
+}
+static void prof_dh_print(void) {
+    char b[1024];
+    b[0] = 0;
+    int ng = prof_ndh;
+    for (int k = 0; k < 10; k++) {
+        int best = -1;
+        for (int i = 0; i < prof_ndh; i++)
+            if (prof_dh[i].n && (best < 0 || prof_dh[i].n > prof_dh[best].n)) best = i;
+        if (best < 0) break;
+        size_t n = strlen(b);
+        snprintf(b + n, sizeof b - n, " [%016llx %ux%u nc%d d%d: %u]", (unsigned long long)prof_dh[best].fs, prof_dh[best].w, prof_dh[best].h, prof_dh[best].nc, prof_dh[best].dp, prof_dh[best].n);
+        prof_dh[best].n = 0;
+    }
+    LOG("[vk] draws by shader+target (%d groups):%s\n", ng, b);
+    prof_ndh = 0;
+}
 static VkQueryPool prof_qp;
 static uint64_t prof_op_ns[CMD_COUNT], prof_op_t;  // (LARECOMP_VK_PROF) render-thread time by command id (exec_list), and when the current one began
 static int prof_op_last = -1;
@@ -2451,6 +2479,7 @@ const char *renderer_stats(void) {
                  prof_dsw / 1e6, prof_cbuf / 1e6, prof_gcopy / 1e6, prof_set_tex / 1e6, prof_set_def / 1e6, prof_set_hash / 1e6, (unsigned long long)stat_gc_memo_hits, (unsigned long long)prof_set_hits,
                  (unsigned long long)prof_set_miss);
         prof_dsw = prof_cbuf = prof_gcopy = prof_set_hits = prof_set_miss = stat_gc_memo_hits = 0;
+        prof_dh_print();
         prof_set_tex = prof_set_def = prof_set_hash = 0;
         n = strlen(stats_text);
         snprintf(stats_text + n, sizeof stats_text - n, " | exec cpu %.0f ms | ops ms:", prof_exec_cpu_ns / 1e6); prof_exec_cpu_ns = 0;
@@ -10039,6 +10068,7 @@ static void draw_(CmdRec *r, bool indexed) {
         }
         if (g_debug_frame && getenv("LARECOMP_LOG_FSHASH")) LOG("[fshash] fs=%llx hash %016llx\n", (unsigned long long)fs, (unsigned long long)last_hash);
         g_cur_fs_hash = last_hash;
+        if (prof) prof_dh_note(last_hash, st.rt.ncolor, st.rt.ncolor && st.rt.color[0] ? (uint32_t)st.rt.color[0]->width : 0, st.rt.ncolor && st.rt.color[0] ? (uint32_t)st.rt.color[0]->height : 0, st.rt.depth != NULL);
 #ifdef __ANDROID__
         {   // LARECOMP_LOG_FSSEEN=1: each fragment shader the first time it draws, and again when it comes back after
             // 3 s without - the shaders only some scenes use (a cutscene's), against a recording
