@@ -112,7 +112,6 @@ public class TOTKRecompAndroidActivity extends SDLActivity {
             if (getIntent() != null && SYSTEM_DRIVER.equals(getIntent().getAction())) dropCustomDriver();
             File driver = customDriver();
             setenv("LARECOMP_VK_DRIVER", driver != null ? driver.getAbsolutePath() : "");
-            setenv("LARECOMP_VK_PROF", "1");
             setenv("LARECOMP_VK_REPLAY", "1");
             setenv("LARECOMP_VK_REPLAY_LOG", "1");
             // testing: the runtime's LARECOMP_* switches from the launch intent, separated by commas (adb shell drops
