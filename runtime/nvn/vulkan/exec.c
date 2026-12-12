@@ -10068,7 +10068,7 @@ static void draw_(CmdRec *r, bool indexed) {
         }
         if (g_debug_frame && getenv("LARECOMP_LOG_FSHASH")) LOG("[fshash] fs=%llx hash %016llx\n", (unsigned long long)fs, (unsigned long long)last_hash);
         g_cur_fs_hash = last_hash;
-        if (prof) prof_dh_note(last_hash, st.rt.ncolor, st.rt.ncolor && st.rt.color[0] ? (uint32_t)st.rt.color[0]->width : 0, st.rt.ncolor && st.rt.color[0] ? (uint32_t)st.rt.color[0]->height : 0, st.rt.depth != NULL);
+        if (prof) prof_dh_note(last_hash, st.rt.ncolor, st.rt.ncolor && st.rt.color[0] ? (uint32_t)st.rt.color[0]->width : st.rt.depth ? (uint32_t)st.rt.depth->width : 0, st.rt.ncolor && st.rt.color[0] ? (uint32_t)st.rt.color[0]->height : st.rt.depth ? (uint32_t)st.rt.depth->height : 0, st.rt.depth != NULL);
 #ifdef __ANDROID__
         {   // LARECOMP_LOG_FSSEEN=1: each fragment shader the first time it draws, and again when it comes back after
             // 3 s without - the shaders only some scenes use (a cutscene's), against a recording
@@ -10985,6 +10985,16 @@ static void draw_(CmdRec *r, bool indexed) {
                 debug_pass_no, (unsigned long long)g_cur_fs_hash, (unsigned long long)pr->code[0], use_index ? icount : count);
             return;
         }
+    }
+    {   // LARECOMP_VK_SKIP_DEPTH=WxH: draws of depth-only passes (no color) whose depth target is WxH are left out
+        static int sd_init; static unsigned sd_w, sd_h;
+        if (!sd_init) {
+            const char *e = getenv("LARECOMP_VK_SKIP_DEPTH");
+            unsigned a1, b1;
+            sd_init = 1;
+            if (e && sscanf(e, "%ux%u", &a1, &b1) == 2) { sd_w = a1; sd_h = b1; }
+        }
+        if (sd_w && !st.rt.ncolor && st.rt.depth && st.rt.depth->width == sd_w && st.rt.depth->height == sd_h) return;
     }
     // ---- draw
     if (!use_index) rpCmdDraw(cb, count, inst, first, base_inst);
@@ -12454,6 +12464,14 @@ static void exec_list(uint64_t handle, int depth) {
             if (gpu_buffer_copy(r->x[0], r->x[1], r->x[2])) break;
 #endif
             wait_why = "buffer -> buffer copy";
+            {   static uint64_t cb_big, cb_small, bb_big, bb_small, cb_at;
+                if (r->x[2] > 4096) { cb_big++; bb_big += r->x[2]; } else { cb_small++; bb_small += r->x[2]; }
+                if (renderer_present_count() >= cb_at) {
+                    cb_at = renderer_present_count() + 120;
+                    LOG("[vk] bufcopy cpu path (total): %llu >4KB (%llu bytes), %llu <=4KB (%llu bytes)\n",
+                        (unsigned long long)cb_big, (unsigned long long)bb_big, (unsigned long long)cb_small, (unsigned long long)bb_small);
+                }
+            }
             {   // LARECOMP_LOG_BUFCOPY=1: the first 30 (where in the frame, how large: each waits for the GPU here)
                 static int log = -1, n;
                 if (log < 0) log = getenv("LARECOMP_LOG_BUFCOPY") != NULL;
