@@ -6641,18 +6641,22 @@ static void vc_mark_gpu(uint64_t lo, uint64_t hi);  // (pages the GPU writes: be
 // land; the destination is pending until its submission is done (bcopy_pending: a draw reading it binds the heap buffer
 // itself, guest_copy). The game reads it on the CPU only after a fence, which waits for the GPU as before.
 // LARECOMP_VK_GPU_BUFCOPY=0: the CPU copy.
+static uint64_t bc_why[8];
 static bool gpu_buffer_copy(uint64_t src, uint64_t dst, uint64_t size) {
     static int on = -1;
     if (on < 0) on = !getenv("LARECOMP_VK_GPU_BUFCOPY") || atoi(getenv("LARECOMP_VK_GPU_BUFCOPY"));
     bcopy_done_at = 0;  // (below: the GPU's progress asked afresh - an old answer would send the copy to the CPU's wait)
     if (bcopy_npend >= BCOPY_PEND) bcopy_pending(0, 0);  // (full: the done ones dropped first)
-    if (!on || AB("bufcopy") == 0 || (!gmem_placed && !(gmem_buf && !gcopy_mode)) || !size || size > 4096 || bcopy_npend >= BCOPY_PEND) return false;
-    if (src < HEAP_BASE || src + size > HEAP_BASE + gmem_size || dst < HEAP_BASE || dst + size > HEAP_BASE + gmem_size) return false;
-    if (src < dst + size && dst < src + size) return false;
-    if (bcopy_pending(src, src + size)) return false;
+    if (!on || AB("bufcopy") == 0) { bc_why[0]++; return false; }
+    if (!gmem_placed && !(gmem_buf && !gcopy_mode)) { bc_why[1]++; return false; }
+    if (!size || size > 4096) { bc_why[2]++; return false; }
+    if (bcopy_npend >= BCOPY_PEND) { bc_why[3]++; return false; }
+    if (src < HEAP_BASE || src + size > HEAP_BASE + gmem_size || dst < HEAP_BASE || dst + size > HEAP_BASE + gmem_size) { bc_why[4]++; return false; }
+    if (src < dst + size && dst < src + size) { bc_why[5]++; return false; }
+    if (bcopy_pending(src, src + size)) { bc_why[6]++; return false; }
     VkBuffer sb, db;
     VkDeviceSize so, dof;
-    if (!heap_at(src - HEAP_BASE, size, &sb, &so) || !heap_at(dst - HEAP_BASE, size, &db, &dof)) return false;  // (across blocks)
+    if (!heap_at(src - HEAP_BASE, size, &sb, &so) || !heap_at(dst - HEAP_BASE, size, &db, &dof)) { bc_why[7]++; return false; }  // (across blocks)
     vk_end_pass();
     VkCommandBuffer cb = vk_cmd();
     vk_full_barrier(cb);
@@ -12470,6 +12474,9 @@ static void exec_list(uint64_t handle, int depth) {
                     cb_at = renderer_present_count() + 120;
                     LOG("[vk] bufcopy cpu path (total): %llu >4KB (%llu bytes), %llu <=4KB (%llu bytes)\n",
                         (unsigned long long)cb_big, (unsigned long long)bb_big, (unsigned long long)cb_small, (unsigned long long)bb_small);
+                    LOG("[vk] bufcopy gpu path refused: off %llu notplaced %llu size %llu pendfull %llu range %llu overlap %llu srcpending %llu blocks %llu\n",
+                        (unsigned long long)bc_why[0], (unsigned long long)bc_why[1], (unsigned long long)bc_why[2], (unsigned long long)bc_why[3],
+                        (unsigned long long)bc_why[4], (unsigned long long)bc_why[5], (unsigned long long)bc_why[6], (unsigned long long)bc_why[7]);
                 }
             }
             {   // LARECOMP_LOG_BUFCOPY=1: the first 30 (where in the frame, how large: each waits for the GPU here)
