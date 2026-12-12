@@ -9949,6 +9949,16 @@ static uint64_t prof_tp_;
 static void draw_(CmdRec *r, bool indexed) {
     if (prof) prof_tp_ = SDL_GetTicksNS();
     if (!st.program) { stat_skipped++; return; }
+    {   // LARECOMP_VK_SKIP_DEPTH=WxH: depth-only passes into a WxH depth target, left out before any of the draw's work
+        static int sdi; static unsigned sdw, sdh;
+        if (!sdi) {
+            const char *e = getenv("LARECOMP_VK_SKIP_DEPTH");
+            unsigned a1, b1;
+            sdi = 1;
+            if (e && sscanf(e, "%ux%u", &a1, &b1) == 2) { sdw = a1; sdh = b1; }
+        }
+        if (sdw && !st.rt.ncolor && st.rt.depth && st.rt.depth->width == sdw && st.rt.depth->height == sdh) { stat_skipped++; return; }
+    }
     ShaderKey vkey = {0}, fkey = {0};
     vkey.glsl = fkey.glsl = 1;
     vkey.flip_y = fkey.flip_y = nvn_window_origin() == 0;
