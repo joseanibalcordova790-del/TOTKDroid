@@ -12502,6 +12502,28 @@ static void exec_list(uint64_t handle, int depth) {
                         (unsigned long long)r->x[2], h0 == h1 ? "unchanged" : "CHANGED");
                 }
             }
+            {   // LARECOMP_BUFCOPY_STATS=1: over every copy, whether its source changed while the wait ran, and the wait's time
+                // (measurement only: the copy still flushes and then moves the bytes, as below)
+                static int st = -1;
+                static uint64_t n_same, n_chg, chg_bytes, wait_ns, next_at;
+                if (st < 0) st = getenv("LARECOMP_BUFCOPY_STATS") != NULL;
+                if (st) {
+                    uint64_t len = r->x[2] < 4096 ? r->x[2] : 4096;
+                    uint64_t h0 = hmix(1469598103934665603ull, (const void *)(uintptr_t)r->x[0], len);
+                    uint64_t t0 = SDL_GetTicksNS();
+                    renderer_flush();
+                    wait_ns += SDL_GetTicksNS() - t0;
+                    uint64_t h1 = hmix(1469598103934665603ull, (const void *)(uintptr_t)r->x[0], len);
+                    if (h0 == h1) n_same++; else { n_chg++; chg_bytes += len; }
+                    memmove((void *)(uintptr_t)r->x[1], (void *)(uintptr_t)r->x[0], r->x[2]);
+                    if (renderer_present_count() >= next_at) {
+                        next_at = renderer_present_count() + 120;
+                        LOG("[vk] bufcopy stats (total): %llu unchanged, %llu CHANGED (%llu bytes), wait %.1f ms\n",
+                            (unsigned long long)n_same, (unsigned long long)n_chg, (unsigned long long)chg_bytes, wait_ns / 1e6);
+                    }
+                    break;
+                }
+            }
             if (!getenv("LARECOMP_BUFCOPY_NOFLUSH")) renderer_flush();
             memmove((void *)(uintptr_t)r->x[1], (void *)(uintptr_t)r->x[0], r->x[2]);
             break;
