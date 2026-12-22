@@ -248,7 +248,6 @@ static _Atomic uint64_t done_cached, done_asked;  // (vk_completed_seq's last an
 static uint64_t fm_sub, fm_wait, fm_wall, fm_gc, fm_wb, fm_gm, fm_ev, fm_n;
 static __thread int fm_on;
 static uint64_t fm_scan, fm_chg, fm_plain;
-static int fm_ab;  // prueba A/B: salto de paginas sin cambios en gcopy_retire
 static inline uint64_t fm_cpu(void) {
     struct timespec t;
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
@@ -264,9 +263,8 @@ static void fm_report(void) {
         LOG("[flush] por frame: %.1f llamadas, %.1f ms de reloj | CPU ms: submit %.2f espera %.2f (gcopy %.2f writeback %.2f gmem %.2f eventos %.2f)\n",
             (double)fm_n / (double)(f - at), fm_wall / k, fm_sub / k, fm_wait / k, fm_gc / k, fm_wb / k, fm_gm / k, fm_ev / k);
     if (at)
-        LOG("[gcopy] salto %s: %.2f MB/frame revisados, %.2f MB cambiados, %.2f MB copia simple\n", fm_ab ? "SI" : "NO",
+        LOG("[gcopy] %.2f MB/frame revisados, %.2f MB cambiados, %.2f MB copia simple\n",
             fm_scan / 1048576.0 / (double)(f - at), fm_chg / 1048576.0 / (double)(f - at), fm_plain / 1048576.0 / (double)(f - at));
-    fm_ab ^= 1;
     fm_scan = fm_chg = fm_plain = 0;
     fm_sub = fm_wait = fm_wall = fm_gc = fm_wb = fm_gm = fm_ev = fm_n = 0;
     at = f;
@@ -7919,7 +7917,7 @@ static void gcopy_retire(uint64_t done) {
             if (fm_on) fm_scan += gc_back[i].len;
             for (uint64_t b = 0; b < gc_back[i].len; b += 256) {
                 // Most of a light or instance buffer is unchanged. Skip clean pages in one compare.
-                if ((fm_ab || resident_lookup_cache_on()) && !(b & 4095) && gc_back[i].len - b >= 4096) {
+                if (!(b & 4095) && gc_back[i].len - b >= 4096) {
                     int k = 0;
                     while (k < 16 && gc_back[i].bseq[b / 256 + k] <= gc_back[i].seq) k++;
                     if (k == 16 && !memcmp(src + b, sh + b, 4096)) {
