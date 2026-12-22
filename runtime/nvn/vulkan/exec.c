@@ -247,6 +247,8 @@ static _Atomic uint64_t done_cached, done_asked;  // (vk_completed_seq's last an
 // medicion: en que se va renderer_flush
 static uint64_t fm_sub, fm_wait, fm_wall, fm_gc, fm_wb, fm_gm, fm_ev, fm_n;
 static __thread int fm_on;
+static uint64_t fm_scan, fm_chg, fm_plain;
+static int fm_ab;  // prueba A/B: salto de paginas sin cambios en gcopy_retire
 static inline uint64_t fm_cpu(void) {
     struct timespec t;
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
@@ -261,6 +263,11 @@ static void fm_report(void) {
     if (at)
         LOG("[flush] por frame: %.1f llamadas, %.1f ms de reloj | CPU ms: submit %.2f espera %.2f (gcopy %.2f writeback %.2f gmem %.2f eventos %.2f)\n",
             (double)fm_n / (double)(f - at), fm_wall / k, fm_sub / k, fm_wait / k, fm_gc / k, fm_wb / k, fm_gm / k, fm_ev / k);
+    if (at)
+        LOG("[gcopy] salto %s: %.2f MB/frame revisados, %.2f MB cambiados, %.2f MB copia simple\n", fm_ab ? "SI" : "NO",
+            fm_scan / 1048576.0 / (double)(f - at), fm_chg / 1048576.0 / (double)(f - at), fm_plain / 1048576.0 / (double)(f - at));
+    fm_ab ^= 1;
+    fm_scan = fm_chg = fm_plain = 0;
     fm_sub = fm_wait = fm_wall = fm_gc = fm_wb = fm_gm = fm_ev = fm_n = 0;
     at = f;
 }
@@ -7896,6 +7903,7 @@ static void gcopy_retire(uint64_t done) {
     for (int i = 0; i < gc_nback; i++) {
         if (gc_back[i].seq <= (gc_back[i].shadow ? lagged : done)) {  // (the plain copies' chunks are reused by done)
             if (!gc_back[i].shadow) {
+                if (fm_on) fm_plain += gc_back[i].len;
                 if (gc_back[i].pre) {
                     gcopy_back_changed((uint8_t *)(uintptr_t)gc_back[i].addr, gc_back[i].src, gc_back[i].pre, gc_back[i].len);
                     free(gc_back[i].pre);
@@ -7908,9 +7916,10 @@ static void gcopy_retire(uint64_t done) {
             uint8_t *g = (uint8_t *)(uintptr_t)gc_back[i].addr, *sh = gc_back[i].shadow;
             const uint8_t *src = gc_back[i].src;
             ga_invalidate(src, gc_back[i].len);
+            if (fm_on) fm_scan += gc_back[i].len;
             for (uint64_t b = 0; b < gc_back[i].len; b += 256) {
                 // Most of a light or instance buffer is unchanged. Skip clean pages in one compare.
-                if (resident_lookup_cache_on() && !(b & 4095) && gc_back[i].len - b >= 4096) {
+                if ((fm_ab || resident_lookup_cache_on()) && !(b & 4095) && gc_back[i].len - b >= 4096) {
                     int k = 0;
                     while (k < 16 && gc_back[i].bseq[b / 256 + k] <= gc_back[i].seq) k++;
                     if (k == 16 && !memcmp(src + b, sh + b, 4096)) {
@@ -7926,6 +7935,7 @@ static void gcopy_retire(uint64_t done) {
                 _Alignas(8) uint8_t now[256];  // (read once: a later submission may be storing into the slot)
                 memcpy(now, src + b, n);
                 if (!memcmp(now, sh + b, n)) continue;  // (GPU unchanged)
+                if (fm_on) fm_chg += n;
                 if (ga_words()) {
                     ga_back_words(g + b, now, sh + b, n, gc_back[i].wseq + b / 4, gc_back[i].seq);
                     continue;
