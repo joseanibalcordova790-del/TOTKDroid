@@ -1047,7 +1047,6 @@ static void event_signal(const CmdRec *r) {  // SignalEvent(event, mode, locatio
     }
     ev_pend[ev_tail++ % 512] = (EventWrite){addr, (uint32_t)r->x[4], r->x[1] == 1, vk_pending_seq()};
     pthread_mutex_unlock(&cq_lock);
-    if (fm_on) fm_gc += m1 - m0, fm_wb += m2 - m1, fm_gm += m3 - m2, fm_ev += fm_cpu() - m3;
 }
 // nvnEventGetValue (objects.c): events of submissions the GPU has finished since anything waited, written now
 void renderer_events_poll(void) {
@@ -1084,6 +1083,7 @@ static void cq_resolve_done(uint64_t done) {  // every slot whose submission is 
     for (int i = 0; i < SUBS; i++) if (cq[i].n && cq[i].seq <= done) cq_resolve(i);
 #endif
     pthread_mutex_unlock(&cq_lock);
+    if (fm_on) fm_gc += m1 - m0, fm_wb += m2 - m1, fm_gm += m3 - m2, fm_ev += fm_cpu() - m3;
 }
 
 static Sub *sub(void) {
