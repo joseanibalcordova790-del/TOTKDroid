@@ -244,6 +244,27 @@ uint64_t drvt_tex_full[3], drvt_tex_full_bytes;  // (textures.c upload_texture: 
 // and reading its value waits in the kernel: asked at every submission (vk_collect_dead, the ring, the caches), it
 // was 73% of the render thread's time there (2026-11-13).
 static _Atomic uint64_t done_cached, done_asked;  // (vk_completed_seq's last answer, and when it asked)
+// medicion: en que se va renderer_flush
+static uint64_t fm_sub, fm_wait, fm_wall, fm_gc, fm_wb, fm_gm, fm_ev, fm_n;
+static __thread int fm_on;
+static inline uint64_t fm_cpu(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+static void fm_report(void) {
+    extern uint64_t renderer_present_count(void);
+    static uint64_t at;
+    uint64_t f = renderer_present_count();
+    if (f < at + 120) return;
+    double k = 1e6 * (double)(f - at);
+    if (at)
+        LOG("[flush] por frame: %.1f llamadas, %.1f ms de reloj | CPU ms: submit %.2f espera %.2f (gcopy %.2f writeback %.2f gmem %.2f eventos %.2f)\n",
+            (double)fm_n / (double)(f - at), fm_wall / k, fm_sub / k, fm_wait / k, fm_gc / k, fm_wb / k, fm_gm / k, fm_ev / k);
+    fm_sub = fm_wait = fm_wall = fm_gc = fm_wb = fm_gm = fm_ev = fm_n = 0;
+    at = f;
+}
+
 static void done_note(uint64_t v) {
     uint64_t c = atomic_load_explicit(&done_cached, memory_order_relaxed);
     while (v > c && !atomic_compare_exchange_weak(&done_cached, &c, v)) {}
@@ -1026,6 +1047,7 @@ static void event_signal(const CmdRec *r) {  // SignalEvent(event, mode, locatio
     }
     ev_pend[ev_tail++ % 512] = (EventWrite){addr, (uint32_t)r->x[4], r->x[1] == 1, vk_pending_seq()};
     pthread_mutex_unlock(&cq_lock);
+    if (fm_on) fm_gc += m1 - m0, fm_wb += m2 - m1, fm_gm += m3 - m2, fm_ev += fm_cpu() - m3;
 }
 // nvnEventGetValue (objects.c): events of submissions the GPU has finished since anything waited, written now
 void renderer_events_poll(void) {
@@ -1038,11 +1060,15 @@ void renderer_events_poll(void) {
 static void cq_resolve_done(uint64_t done) {  // every slot whose submission is done
     // (what shaders stored is in guest memory before the events say so: the game read the old bytes after a poll that
     // saw its event signalled, as the copies only landed at the next wait)
+    uint64_t m0 = fm_on ? fm_cpu() : 0;
 #ifdef __ANDROID__
     gcopy_retire(done);
 #endif
+    uint64_t m1 = fm_on ? fm_cpu() : 0;
     wb_apply(done);
+    uint64_t m2 = fm_on ? fm_cpu() : 0;
     gmem_invalidate_done(done);
+    uint64_t m3 = fm_on ? fm_cpu() : 0;
     pthread_mutex_lock(&cq_lock);
     events_apply(done);
 #ifdef __ANDROID__
@@ -1505,9 +1531,15 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
 void renderer_submit(void) { vk_submit_extra(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE); }
 
 void renderer_flush(void) {
+    uint64_t w0 = SDL_GetTicksNS(), a = fm_cpu();
     renderer_submit();
+    uint64_t b = fm_cpu();
     if (!wait_why) wait_why = "flush";
+    fm_on = 1;
     vk_wait_seq(submit_seq);
+    fm_on = 0;
+    fm_sub += b - a, fm_wait += fm_cpu() - b, fm_wall += SDL_GetTicksNS() - w0, fm_n++;
+    fm_report();
 }
 
 void renderer_sync(void) {
