@@ -249,7 +249,6 @@ static uint64_t fm_sub, fm_wait, fm_wall, fm_gc, fm_wb, fm_gm, fm_ev, fm_n;
 static __thread int fm_on;
 static uint64_t fm_scan, fm_chg, fm_plain;
 static uint64_t fm_gcw;
-static int gcm_on;  // prueba A/B: comparar paginas en 2 hilos
 static inline uint64_t fm_cpu(void) {
     struct timespec t;
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
@@ -265,11 +264,10 @@ static void fm_report(void) {
         LOG("[flush] por frame: %.1f llamadas, %.1f ms de reloj | CPU ms: submit %.2f espera %.2f (gcopy %.2f writeback %.2f gmem %.2f eventos %.2f)\n",
             (double)fm_n / (double)(f - at), fm_wall / k, fm_sub / k, fm_wait / k, fm_gc / k, fm_wb / k, fm_gm / k, fm_ev / k);
     if (at)
-        LOG("[gcopy] hilos %d: reloj %.2f ms/frame, %.2f MB/frame revisados, %.2f MB cambiados, %.2f MB copia simple\n",
-            gcm_on ? 2 : 1, fm_gcw / 1e6 / (double)(f - at),
+        LOG("[gcopy] reloj %.2f ms/frame, %.2f MB/frame revisados, %.2f MB cambiados, %.2f MB copia simple\n",
+            fm_gcw / 1e6 / (double)(f - at),
             fm_scan / 1048576.0 / (double)(f - at), fm_chg / 1048576.0 / (double)(f - at), fm_plain / 1048576.0 / (double)(f - at));
     fm_scan = fm_chg = fm_plain = fm_gcw = 0;
-    gcm_on ^= 1;
     fm_sub = fm_wait = fm_wall = fm_gc = fm_wb = fm_gm = fm_ev = fm_n = 0;
     at = f;
 }
@@ -8001,7 +7999,7 @@ static void gcopy_retire(uint64_t done) {
     }
     pthread_mutex_lock(&gc_lock);
     uint64_t w0 = fm_on ? plat_now_ns() : 0;
-    int mt = gcm_on && gcm_plan(lagged);
+    int mt = gcm_plan(lagged);
     uint32_t pg = 0;  // (primera pagina de esta entrada en gcm_clean)
     int k = 0;
     for (int i = 0; i < gc_nback; i++) {
