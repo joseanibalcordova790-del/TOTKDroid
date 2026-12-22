@@ -248,6 +248,8 @@ static _Atomic uint64_t done_cached, done_asked;  // (vk_completed_seq's last an
 static uint64_t fm_sub, fm_wait, fm_wall, fm_gc, fm_wb, fm_gm, fm_ev, fm_n;
 static __thread int fm_on;
 static uint64_t fm_scan, fm_chg, fm_plain;
+static uint64_t fm_gcw;
+static int gcm_on;  // prueba A/B: comparar paginas en 2 hilos
 static inline uint64_t fm_cpu(void) {
     struct timespec t;
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
@@ -263,9 +265,11 @@ static void fm_report(void) {
         LOG("[flush] por frame: %.1f llamadas, %.1f ms de reloj | CPU ms: submit %.2f espera %.2f (gcopy %.2f writeback %.2f gmem %.2f eventos %.2f)\n",
             (double)fm_n / (double)(f - at), fm_wall / k, fm_sub / k, fm_wait / k, fm_gc / k, fm_wb / k, fm_gm / k, fm_ev / k);
     if (at)
-        LOG("[gcopy] %.2f MB/frame revisados, %.2f MB cambiados, %.2f MB copia simple\n",
+        LOG("[gcopy] hilos %d: reloj %.2f ms/frame, %.2f MB/frame revisados, %.2f MB cambiados, %.2f MB copia simple\n",
+            gcm_on ? 2 : 1, fm_gcw / 1e6 / (double)(f - at),
             fm_scan / 1048576.0 / (double)(f - at), fm_chg / 1048576.0 / (double)(f - at), fm_plain / 1048576.0 / (double)(f - at));
-    fm_scan = fm_chg = fm_plain = 0;
+    fm_scan = fm_chg = fm_plain = fm_gcw = 0;
+    gcm_on ^= 1;
     fm_sub = fm_wait = fm_wall = fm_gc = fm_wb = fm_gm = fm_ev = fm_n = 0;
     at = f;
 }
@@ -7889,6 +7893,105 @@ static bool resident_lookup_cache_on(void) {
 #endif
 }
 
+// Comparacion de paginas de gcopy_retire repartida entre este hilo y un ayudante. El ayudante solo lee (src, shadow,
+// bseq); la escritura de vuelta sigue en un solo hilo. Todo se usa con gc_lock tomado.
+typedef struct { const uint8_t *src, *sh; const uint64_t *bseq; uint64_t seq; uint32_t first, n; } GcmJob;
+static GcmJob *gcm_job;
+static int gcm_njob, gcm_job_cap;
+static uint8_t *gcm_clean;
+static uint32_t gcm_npage, gcm_page_cap;
+static _Atomic uint32_t gcm_next;
+static pthread_mutex_t gcm_m = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t gcm_go = PTHREAD_COND_INITIALIZER, gcm_end = PTHREAD_COND_INITIALIZER;
+static int gcm_open, gcm_busy, gcm_state;  // (gcm_state: 0 sin crear, 1 listo, -1 no se pudo)
+static uint64_t gcm_gen;
+
+static inline int gcm_page_clean(const uint8_t *src, const uint8_t *sh, const uint64_t *bseq, uint64_t seq) {
+    for (int k = 0; k < 16; k++)
+        if (bseq[k] > seq) return 0;
+    return !memcmp(src, sh, 4096);
+}
+
+static void gcm_work(void) {
+    for (;;) {
+        uint32_t p = atomic_fetch_add(&gcm_next, 16);  // (64 KB cada vez: el hilo lento hace menos)
+        if (p >= gcm_npage) return;
+        uint32_t end = p + 16 < gcm_npage ? p + 16 : gcm_npage;
+        int lo = 0, hi = gcm_njob - 1;
+        while (lo < hi) {
+            int mid = (lo + hi + 1) / 2;
+            if (gcm_job[mid].first <= p) lo = mid; else hi = mid - 1;
+        }
+        for (; p < end; p++) {
+            while (p >= gcm_job[lo].first + gcm_job[lo].n) lo++;
+            const GcmJob *q = &gcm_job[lo];
+            uint64_t o = (uint64_t)(p - q->first) * 4096;
+            gcm_clean[p] = (uint8_t)gcm_page_clean(q->src + o, q->sh + o, q->bseq + o / 256, q->seq);
+        }
+    }
+}
+
+static void *gcm_thread(void *arg) {
+    (void)arg;
+    uint64_t seen = 0;
+    pthread_mutex_lock(&gcm_m);
+    for (;;) {
+        while (!gcm_open || gcm_gen == seen) pthread_cond_wait(&gcm_go, &gcm_m);
+        seen = gcm_gen;
+        gcm_busy = 1;
+        pthread_mutex_unlock(&gcm_m);
+        gcm_work();
+        pthread_mutex_lock(&gcm_m);
+        gcm_busy = 0;
+        pthread_cond_signal(&gcm_end);
+    }
+    return NULL;
+}
+
+// Marca en gcm_clean las paginas sin cambios de lo que toca retirar. 0: poco trabajo o sin hilo (se compara como antes)
+static int gcm_plan(uint64_t lagged) {
+    gcm_njob = 0;
+    gcm_npage = 0;
+    for (int i = 0; i < gc_nback; i++) {
+        const GcBack *w = &gc_back[i];
+        if (!w->shadow || w->seq > lagged || w->len < 4096) continue;
+        if (gcm_njob == gcm_job_cap) {
+            int cap = gcm_job_cap ? gcm_job_cap * 2 : 256;
+            GcmJob *j = realloc(gcm_job, (size_t)cap * sizeof *j);
+            if (!j) return 0;
+            gcm_job = j, gcm_job_cap = cap;
+        }
+        uint32_t n = (uint32_t)(w->len / 4096);
+        gcm_job[gcm_njob++] = (GcmJob){w->src, w->shadow, w->bseq, w->seq, gcm_npage, n};
+        gcm_npage += n;
+    }
+    if (gcm_npage < 64) return 0;  // (menos de 256 KB: despertar al otro hilo no compensa)
+    if (gcm_npage > gcm_page_cap) {
+        uint8_t *c = realloc(gcm_clean, gcm_npage);
+        if (!c) return 0;
+        gcm_clean = c, gcm_page_cap = gcm_npage;
+    }
+    if (!gcm_state) {
+        pthread_t t;
+        gcm_state = pthread_create(&t, NULL, gcm_thread, NULL) ? -1 : 1;
+        if (gcm_state > 0) pthread_detach(t);
+    }
+    if (gcm_state < 0) return 0;
+    for (int j = 0; j < gcm_njob; j++) ga_invalidate(gcm_job[j].src, (uint64_t)gcm_job[j].n * 4096);
+    pthread_mutex_lock(&gcm_m);
+    atomic_store(&gcm_next, 0);
+    gcm_open = 1;
+    gcm_gen++;
+    pthread_cond_signal(&gcm_go);
+    pthread_mutex_unlock(&gcm_m);
+    gcm_work();
+    pthread_mutex_lock(&gcm_m);
+    gcm_open = 0;
+    while (gcm_busy) pthread_cond_wait(&gcm_end, &gcm_m);
+    pthread_mutex_unlock(&gcm_m);
+    return 1;
+}
+
 static void gcopy_retire(uint64_t done) {
     uint64_t lagged;
     {   // LARECOMP_GC_LAG=<n> (test): stores land n submissions late, as on a slow GPU
@@ -7897,6 +8000,9 @@ static void gcopy_retire(uint64_t done) {
         lagged = lag && done > (uint64_t)lag ? done - (uint64_t)lag : lag ? 0 : done;
     }
     pthread_mutex_lock(&gc_lock);
+    uint64_t w0 = fm_on ? plat_now_ns() : 0;
+    int mt = gcm_on && gcm_plan(lagged);
+    uint32_t pg = 0;  // (primera pagina de esta entrada en gcm_clean)
     int k = 0;
     for (int i = 0; i < gc_nback; i++) {
         if (gc_back[i].seq <= (gc_back[i].shadow ? lagged : done)) {  // (the plain copies' chunks are reused by done)
@@ -7918,9 +8024,8 @@ static void gcopy_retire(uint64_t done) {
             for (uint64_t b = 0; b < gc_back[i].len; b += 256) {
                 // Most of a light or instance buffer is unchanged. Skip clean pages in one compare.
                 if (!(b & 4095) && gc_back[i].len - b >= 4096) {
-                    int k = 0;
-                    while (k < 16 && gc_back[i].bseq[b / 256 + k] <= gc_back[i].seq) k++;
-                    if (k == 16 && !memcmp(src + b, sh + b, 4096)) {
+                    if (mt ? gcm_clean[pg + b / 4096]
+                           : gcm_page_clean(src + b, sh + b, gc_back[i].bseq + b / 256, gc_back[i].seq)) {
                         b += 4096 - 256;
                         continue;
                     }
@@ -7945,9 +8050,11 @@ static void gcopy_retire(uint64_t done) {
                 ga_back_block(g + b, now, sh + b, n);
                 memcpy(sh + b, now, n);
             }
+            pg += (uint32_t)(gc_back[i].len / 4096);
         } else gc_back[k++] = gc_back[i];
     }
     gc_nback = k;
+    if (fm_on) fm_gcw += plat_now_ns() - w0;
     pthread_mutex_unlock(&gc_lock);
 }
 
