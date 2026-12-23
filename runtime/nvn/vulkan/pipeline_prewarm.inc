@@ -69,6 +69,8 @@ static bool pw_logged_loaded;
 static unsigned pw_logged_loads;
 static uint64_t pw_frame = UINT64_MAX, pw_reset_frame, pw_load_start_ns, pw_first_dirty_ns;
 static unsigned pw_queued_load, pw_queued_boot, pw_seen_boot, pw_ready_boot;
+static unsigned pw_d_frames, pw_d_busy, pw_d_pending, pw_d_full, pw_d_loads, pw_d_use_logs, pw_d_seen_logged;
+static uint64_t pw_d_use_ns;
 
 static uint64_t prewarm_scene_frame(void) {
     uint64_t s = g_scene_frame;
@@ -329,6 +331,46 @@ static void *pw_cache_find(const VkObjectCache *cache, uint64_t key) {
     return cache->entries[slot].key == key ? cache->entries[slot].object : NULL;
 }
 
+// Diagnostics only: what the last loading screen could have prewarmed.
+static void pw_diag_load(uint64_t now) {
+    if (!pw_count || pw_d_loads >= 40) return;
+    pw_d_loads++;
+    uint8_t seen[PW_MAX_CAP] = {0};
+    unsigned progs = 0, with_prog = 0, built = 0;
+    for (size_t j = 0; j < prog_cache.capacity; j++) {
+        Prog *pr = prog_cache.entries[j].object;
+        if (!pr || atomic_load(&pr->state) != 1 || !pr->pw_id.vs_h || !pr->layout) continue;
+        progs++;
+        for (uint16_t cur = pw_find_prog_head(pr->pw_id.vs_h); cur; cur = pw_next_plus_1[cur - 1]) {
+            unsigned idx = (unsigned)(cur - 1);
+            if (seen[idx] || memcmp(&pw_records[idx].prog, &pr->pw_id, sizeof pr->pw_id) != 0) continue;
+            seen[idx] = 1;
+            with_prog++;
+            PipeKey k;
+            memset(&k, 0, sizeof k);
+            memcpy(&k.color, pw_records[idx].baked, PW_BAKED_SIZE);
+            k.prog = pr;
+            uint64_t ph = hash_words(0xcbf29ce484222325ull, &k, sizeof k);
+            if (!ph) ph = 1;
+            if (pw_cache_find(&pipe_cache, ph)) built++;
+        }
+    }
+    LOG("[vk] prewarm diag: load %u: %u ms, %u frames (%u compile busy, %u previous pending, %u cache full), "
+        "queued %u; programs ready %u, records with program %u/%u (%u already built)\n",
+        pw_d_loads, (unsigned)((now - pw_load_start_ns) / 1000000ull), pw_d_frames, pw_d_busy,
+        pw_d_pending, pw_d_full, pw_queued_load, progs, with_prog, pw_count, built);
+}
+
+static void pw_diag_use(uint64_t now) {
+    if (!pw_queued_boot || pw_seen_boot == pw_d_seen_logged || pw_d_use_logs >= 30) return;
+    if (now - pw_d_use_ns < 10000000000ull) return;
+    pw_d_use_ns = now;
+    pw_d_seen_logged = pw_seen_boot;
+    pw_d_use_logs++;
+    LOG("[vk] prewarm diag: use: queued %u, drawn %u, ready at first draw %u\n",
+        pw_queued_boot, pw_seen_boot, pw_ready_boot);
+}
+
 static void prewarm_tick(void) {
     if (!prewarm_supported() || rt_reboot_requested()) return;
     if (!pw_read) {
@@ -350,13 +392,17 @@ static void prewarm_tick(void) {
         pw_loading = true;
         pw_load_start_ns = now;
         pw_queued_load = 0;
+        pw_d_frames = pw_d_busy = pw_d_pending = pw_d_full = 0;
     } else if (pw_loading && (!want_loading || now - pw_load_start_ns >= PW_LOAD_TIMEOUT_NS)) {
         pw_loading = false;
+        pw_diag_load(now);
         if ((pw_queued_load > 0 || pw_logged_loads == 0) && pw_count > 0 && pw_logged_loads < 20) {
             pw_logged_loads++;
             LOG("[vk] pipeline prewarming: %u queued while loading (%u recorded)\n", pw_queued_load, pw_count);
         }
     }
+
+    pw_diag_use(now);
 
     if (!pw_loading) {
         if (pw_dirty && pw_first_dirty_ns && now - pw_first_dirty_ns >= PW_FLUSH_INTERVAL_NS)
@@ -366,16 +412,17 @@ static void prewarm_tick(void) {
     if (!pw_count) return;
     if (pw_frame == frame) return;
     pw_frame = frame;
+    pw_d_frames++;
 
-    if (pw_pending && !pw_pending->evicted && atomic_load(&pw_pending->state) == 0) return;
+    if (pw_pending && !pw_pending->evicted && atomic_load(&pw_pending->state) == 0) { pw_d_pending++; return; }
     pw_pending = NULL;
 
     int keep = pipe_keep();
     if (keep > 0) {
         size_t live = (size_t)atomic_load(&live_gpipes);
-        if (live + PW_HEADROOM >= (size_t)keep || pipe_cache.count + PW_HEADROOM >= (size_t)keep) return;
+        if (live + PW_HEADROOM >= (size_t)keep || pipe_cache.count + PW_HEADROOM >= (size_t)keep) { pw_d_full++; return; }
     }
-    if (!prewarm_workers_idle()) return;
+    if (!prewarm_workers_idle()) { pw_d_busy++; return; }
 
     for (size_t j = 0; j < prog_cache.capacity; j++) {
         Prog *pr = prog_cache.entries[j].object;
@@ -466,6 +513,9 @@ static void prewarm_reset(void) {
     pw_load_start_ns = 0;
     pw_first_dirty_ns = 0;
     pw_queued_load = pw_queued_boot = pw_seen_boot = pw_ready_boot = 0;
+    pw_d_frames = pw_d_busy = pw_d_pending = pw_d_full = 0;
+    pw_d_loads = pw_d_use_logs = pw_d_seen_logged = 0;
+    pw_d_use_ns = 0;
     memset(pw_attempted, 0, sizeof pw_attempted);
     pw_cap_val = 0;
     atomic_store_explicit(&pw_env, -2, memory_order_relaxed);
