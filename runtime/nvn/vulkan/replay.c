@@ -215,37 +215,6 @@ static inline void run(uint64_t *p, uint64_t h) {
     }
 }
 
-// ---- prueba A/B: cuanto gira el hilo de replay antes de dormir (2000 us / 200 us), alternando cada 300 frames
-#include <time.h>
-#define AB_FRAMES 300
-#define AB_SKIP 30
-static uint64_t ab_sleeps, ab_busy;  // (solo del hilo de replay)
-static uint64_t ab_cpu_ns(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
-    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
-}
-static void ab_spin_step(void) {
-    static uint64_t next, f0, t0, c0, s0, b0, d0, dn0;
-    static int side, measuring;
-    uint64_t f = renderer_present_count();
-    if (f < next) return;
-    uint64_t now = plat_now_ns(), cpu = ab_cpu_ns();
-    if (!measuring) {
-        f0 = f, t0 = now, c0 = cpu, s0 = ab_sleeps, b0 = ab_busy, d0 = st_drain_ns, dn0 = st_drains;
-        measuring = 1, next = f + AB_FRAMES;
-        return;
-    }
-    double n = (double)(f - f0), wall = (double)(now - t0);
-    LOG("[spin] %llu us: %.1f fps | replay CPU %.0f%% (%.2f ms, grabando %.2f ms) | sleeps %.1f | esperas del render %.1f (%.3f ms) por frame\n",
-        (unsigned long long)(spin_ns / 1000), n * 1e9 / wall, 100.0 * (double)(cpu - c0) / wall, (double)(cpu - c0) / 1e6 / n,
-        (double)(ab_busy - b0) / 1e6 / n, (double)(ab_sleeps - s0) / n, (double)(st_drains - dn0) / n,
-        (double)(st_drain_ns - d0) / 1e6 / n);
-    side ^= 1;
-    spin_ns = side ? 200000 : 2000000;
-    measuring = 0, next = f + AB_SKIP;
-}
-
 static _Atomic int rp_tid;
 int vk_rp_tid(void) { return atomic_load_explicit(&rp_tid, memory_order_relaxed); }
 static void *rp_main(void *arg) {
@@ -292,12 +261,10 @@ static void *rp_main(void *arg) {
                 vk_wd_set(WD_RP_SLEEP, r);  // (freeze watchdog: idle, nothing published; the replay thread's own slot)
                 futex_wait(&rp_sleeping, 1);
                 atomic_fetch_add_explicit(&st_sleeps_atomic, 1, memory_order_relaxed);
-                ab_sleeps++;
                 t0 = 0;
             }
         }
         uint64_t tb = log_on ? plat_now_ns() : 0;
-        uint64_t ta = plat_now_ns();
         vk_wd_set(WD_RP_RUN, r);  // (once per batch, not per packet)
         for (unsigned k = 0; r != w;) {
             uint32_t idx = (uint32_t)r & (RP_WORDS - 1);
@@ -323,8 +290,6 @@ static void *rp_main(void *arg) {
         atomic_store_explicit(&rp_rpos, r, memory_order_release);
         vk_wd_set(WD_NONE, 0);  // (the batch is done: spinning for the next is not a marked call)
         if (tb) atomic_fetch_add_explicit(&st_busy_atomic, plat_now_ns() - tb, memory_order_relaxed);
-        ab_busy += plat_now_ns() - ta;
-        ab_spin_step();
     }
     return NULL;
 }
