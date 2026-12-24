@@ -55,6 +55,15 @@ jobs:
       - name: Build native dependencies
         run: bash android/deps/build_deps.sh
 
+      - name: Use the fixed signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_B64 }}
+        run: |
+          test -n "$KEYSTORE_B64" || { echo "error: falta el secreto DEBUG_KEYSTORE_B64" >&2; exit 1; }
+          d="${ANDROID_USER_HOME:-$HOME/.android}"
+          mkdir -p "$d"
+          echo "$KEYSTORE_B64" | base64 -d > "$d/debug.keystore"
+
       - name: Build APK variant(s)
         working-directory: android/totkrecompandroid
         env:
@@ -76,6 +85,13 @@ jobs:
               exit 2
               ;;
           esac
+
+      - name: Show the APK certificate
+        run: |
+          bt=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          for a in android/totkrecompandroid/app/build/outputs/apk/*/*.apk; do
+            "$bt"/apksigner verify --print-certs "$a" | grep SHA-256 || true
+          done
 
       - name: Upload APK artifact(s)
         uses: actions/upload-artifact@v4
