@@ -13,10 +13,10 @@
 #define PW_MAGIC "TOTKPW01"
 enum {
     PW_VERSION = 1,
-    PW_DEFAULT_CAP = 256,
-    PW_MAX_CAP = 512,
+    PW_DEFAULT_CAP = 2048,
+    PW_MAX_CAP = 2048,
     PW_HEADROOM = 256,
-    PW_IDX_BUCKETS = 1024,
+    PW_IDX_BUCKETS = 4096,
 };
 #define PW_LOAD_TIMEOUT_NS   30000000000ull
 #define PW_FLUSH_INTERVAL_NS 10000000000ull
@@ -404,11 +404,9 @@ static void prewarm_tick(void) {
 
     pw_diag_use(now);
 
-    if (!pw_loading) {
-        if (pw_dirty && pw_first_dirty_ns && now - pw_first_dirty_ns >= PW_FLUSH_INTERVAL_NS)
-            prewarm_save();
-        return;
-    }
+    // In the world too: its programs only appear after the loading screen has ended.
+    if (!pw_loading && pw_dirty && pw_first_dirty_ns && now - pw_first_dirty_ns >= PW_FLUSH_INTERVAL_NS)
+        prewarm_save();
     if (!pw_count) return;
     if (pw_frame == frame) return;
     pw_frame = frame;
