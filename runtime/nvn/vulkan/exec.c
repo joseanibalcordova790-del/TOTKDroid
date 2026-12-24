@@ -2032,8 +2032,8 @@ static void gate_refresh(void) {
     int n = g_gate_workers;
     // (Mali pipelines take ~0.4 MB vs Turnip's hundreds of MB; holding to 1 under 600 MB stalled all 3 other workers
     // behind a single cold shaderc compile in Lookout Landing while MemAvailable sat at ~500-580 MB on a 16 GB phone)
-    uint64_t one_mb = g_vk.props.vendorID == 0x13B5 ? 300 : 600;
-    uint64_t two_mb = g_vk.props.vendorID == 0x1002 ? 800 : 1200;  // (RADV on Xclipse: 3 from 800 MB)
+    uint64_t one_mb = g_vk.props.vendorID == 0x13B5 ? 300 : strstr(g_vk.props.deviceName, "RADV") ? 500 : 600;
+    uint64_t two_mb = strstr(g_vk.props.deviceName, "RADV") ? 800 : 1200;  // (RADV on Xclipse: 3 from 800 MB)
     if (av) n = av < one_mb ? 1 : av < two_mb && n > 2 ? 2 : av < 1200 && n > 3 ? 3 : n;
     bool maps_tight = mx > 0 && maps >= 0 && maps * 100 >= mx * 60;
     if (maps_tight) {
