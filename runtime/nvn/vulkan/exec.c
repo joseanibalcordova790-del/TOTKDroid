@@ -50,6 +50,20 @@ int vk_ab(const char *what);
 #define AB(what) (ab_n == 0 ? -1 : vk_ab(what))
 static uint64_t hash_words(uint64_t h, const void *p, size_t n);
 
+// (diagnosis) why draws are skipped; distinct objects per stats window
+enum { SKW_NOPROG, SKW_PROG, SKW_PROGFAIL, SKW_PIPE, SKW_PIPEFAIL, SKW_COLL, SKW_N };
+static uint64_t skw_n[SKW_N];
+static const void *skw_set[SKW_N][2048];
+static unsigned skw_uniq[SKW_N];
+static void skw_add(int why, const void *obj) {
+    skw_n[why]++;
+    if (!obj) return;
+    unsigned b = (unsigned)(((uintptr_t)obj >> 4) * 2654435761u) & 2047u;
+    for (int i = 0; i < 2048; i++, b = (b + 1) & 2047u) {
+        if (skw_set[why][b] == obj) return;
+        if (!skw_set[why][b]) { skw_set[why][b] = obj; skw_uniq[why]++; return; }
+    }
+}
 static uint64_t stat_draws, stat_skipped, stat_passes, stat_dispatches, stat_wait_ns, stat_flushes, stat_feedback_copies;
 static uint64_t stat_dchained;  // (dispatches with no barrier before them: dchain)
 static uint64_t stat_feedback_reads;  // (attachments sampled as they are: only read, resolve_feedback)
@@ -2589,6 +2603,20 @@ const char *renderer_stats(void) {
         prof_views_created = 0;
         prof_tex_checks = prof_tex_samples = prof_tex_full = prof_tex_full_bytes = prof_tex_dyn = 0;
         prof_exec = prof_draw = prof_sets = prof_vtx = prof_submit = prof_pre = prof_key = prof_dyn = prof_tex = prof_up = prof_gpu = 0;
+    }
+    {
+        uint64_t tot = 0;
+        for (int i = 0; i < SKW_N; i++) tot += skw_n[i];
+        if (tot) {
+            LOG("[vk] skipwhy: noprog %llu (%u), prog building %llu (%u), prog failed %llu (%u), "
+                "pipe building %llu (%u), pipe failed %llu (%u), collision %llu (%u)\n",
+                (unsigned long long)skw_n[0], skw_uniq[0], (unsigned long long)skw_n[1], skw_uniq[1],
+                (unsigned long long)skw_n[2], skw_uniq[2], (unsigned long long)skw_n[3], skw_uniq[3],
+                (unsigned long long)skw_n[4], skw_uniq[4], (unsigned long long)skw_n[5], skw_uniq[5]);
+            memset(skw_n, 0, sizeof skw_n);
+            memset(skw_set, 0, sizeof skw_set);
+            memset(skw_uniq, 0, sizeof skw_uniq);
+        }
     }
     stat_draws = stat_skipped = stat_passes = stat_dispatches = stat_dchained = stat_flushes = stat_wait_ns = 0;
     return stats_text;
@@ -10159,6 +10187,8 @@ static void draw_(CmdRec *r, bool indexed) {
     if (pr && keep) wait_built_job(&pr->state, &pr->urgent, pr, pr->code[1]);
     if (!pr || atomic_load(&pr->state) != 1) {
         stat_skipped++;
+        if (!pr) skw_add(SKW_NOPROG, st.program);
+        else skw_add(atomic_load(&pr->state) ? SKW_PROGFAIL : SKW_PROG, pr);
         skip_note("shader");
         if (pr && !atomic_load(&pr->state)) prog_bump(pr);
         return;
@@ -10690,6 +10720,7 @@ static void draw_(CmdRec *r, bool indexed) {
         pp = entry->object;
 #ifdef __ANDROID__
         if (pp && pp->prewarmed && memcmp(&k, &pp->k, sizeof k) != 0 && !prewarm_resolve_collision(pp, &k)) {
+            skw_add(SKW_COLL, pp);
             stat_skipped++;  // (a prewarmed pipeline of another key under this hash, still building: this draw is skipped)
             skip_note("pipeline");
             return;
@@ -10731,6 +10762,7 @@ static void draw_(CmdRec *r, bool indexed) {
         if (g_debug_frame) LOG("[draw]   skipped: pipeline %s\n", atomic_load(&pp->state) ? "failed" : "still building");
         stat_skipped++;
         skip_note("pipeline");
+        skw_add(atomic_load(&pp->state) ? SKW_PIPEFAIL : SKW_PIPE, pp);
         if (!atomic_load(&pp->state)) build_bump(pp);
         return;
     }
