@@ -2118,9 +2118,30 @@ static void *worker(void *a) {
         g_gate_active++;
         if (wid >= 0) g_job_t0[wid] = SDL_GetTicksNS();
         pthread_mutex_unlock(&jobs_lock);
+        uint64_t cola_t0 = SDL_GetTicksNS();
         j->fn(j->arg);
         free(j);
         pthread_mutex_lock(&jobs_lock);
+        {   // (diag: cuanto tarda cada trabajo de la cola y cuantos esperan; bajo jobs_lock)
+            static int cn, clargos;
+            static uint64_t csum, cmax, cdesde;
+            uint64_t cola_t1 = SDL_GetTicksNS(), dt = cola_t1 - cola_t0;
+            cn++;
+            csum += dt;
+            if (dt > cmax) cmax = dt;
+            if (dt >= 1000000000ull) clargos++;
+            if (!cdesde) cdesde = cola_t0;
+            if (cola_t1 - cdesde >= 2000000000ull || (!jobs_head && cn >= 20)) {
+                int espera = 0;
+                for (Job *q = jobs_head; q; q = q->next) espera++;
+                LOG("[vk] cola: %d trabajos en %llu ms, media %llu ms, max %llu ms, largos %d, en espera %d, limite %d\n", cn,
+                    (unsigned long long)((cola_t1 - cdesde) / 1000000), (unsigned long long)(csum / cn / 1000000),
+                    (unsigned long long)(cmax / 1000000), clargos, espera, (int)atomic_load(&g_gate_slots));
+                cn = clargos = 0;
+                csum = cmax = 0;
+                cdesde = cola_t1;
+            }
+        }
         g_gate_active--;
         if (wid >= 0) g_job_t0[wid] = 0;
         if (!g_gate_off) pthread_cond_broadcast(&jobs_cond);  // (gated workers: a slot is free)
