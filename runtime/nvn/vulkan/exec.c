@@ -4564,7 +4564,7 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool 
         p->meta_key_ok[0] = mw_stage_key((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0], p->const_bytes[0], STAGE_VERTEX, &p->vkey,
                                          &cfg, MW_TRANSLATOR_ID, &p->meta_h1[0], &p->meta_h2[0]);
         if (p->meta_key_ok[0] && mw_meta_exists("cache/spirv", p->meta_h1[0])) {
-            run_job_ex(prog_fast_or_translate, p, urgent);
+            run_translate_ex(prog_fast_or_translate, p, urgent);
             return p;
         }
     }
