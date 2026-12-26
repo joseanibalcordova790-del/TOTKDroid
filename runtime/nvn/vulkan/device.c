@@ -873,6 +873,12 @@ static void create_device(void) {
                                                        .scalarBlockLayout = VK_TRUE, .pNext = &e_b8};
     VkPhysicalDevice16BitStorageFeatures e_b16 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES,
                                                   .storageBuffer16BitAccess = h11.storageBuffer16BitAccess, .pNext = &e_sbl};
+    {   // (pipelines en cache sin pasar por la cola: exec.c)
+        extern bool vk_pipe_cache_only_ok;
+        vk_pipe_cache_only_ok = g_vk.api >= VK_API_VERSION_1_3 && h13.pipelineCreationCacheControl;
+        if (vk_pipe_cache_only_ok) f13.pipelineCreationCacheControl = VK_TRUE;
+        LOG("[vk-cap] pipeline cache control: %s\n", vk_pipe_cache_only_ok ? "on" : "off");
+    }
     if (g_vk.api < VK_API_VERSION_1_3) {
         void *x = f13.pNext;  // (the 1.3 extensions' in use, ahead of the optional ones f13 led to)
 #define ECHAIN(on, s) do { if (on) { (s).pNext = x; x = &(s); } } while (0)

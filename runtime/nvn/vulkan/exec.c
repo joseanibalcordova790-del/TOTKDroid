@@ -5079,6 +5079,10 @@ static bool fs_elide(const PipeKey *k) {
     return true;
 }
 
+bool vk_pipe_cache_only_ok;  // (device.c: pipelineCreationCacheControl activado)
+// (este hilo: crear solo si el driver no tiene que compilar; t_falta: habia que compilar)
+static _Thread_local bool t_solo_cache, t_falta;
+
 static void build_pipeline(void *arg) {
     Pipe *pp = arg;
     if (atomic_load_explicit(&jobs_abort, memory_order_acquire)) { signal_build_done(&pp->state, 2); return; }  // (jobs_drain)
@@ -5181,9 +5185,14 @@ static void build_pipeline(void *arg) {
         if (logp) LOG("[pipe] compiling vs %llx fs %llx\n", (unsigned long long)k->prog->code[0], (unsigned long long)k->prog->code[1]);
     }
 #endif
+    if (t_solo_cache) pi.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
     uint64_t fp = vk_fp_host("a pipeline");  // (FPCR 0 around the compile: vk_fpenv.h)
     VkResult r = vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &pp->pipe);
     vk_fp_put(fp);
+    if (t_solo_cache && r == VK_PIPELINE_COMPILE_REQUIRED) {  // (nada creado ni senalado: lo hara la cola)
+        t_falta = true;
+        return;
+    }
     {   // LARECOMP_PIPE_FAIL_OOM=<n>: the n-th to (n+19)-th pipelines built fail once as out of device memory (a test of
         // the retry, BOTWRecomp 2d825023, #520; twenty, so some of them are drawn again)
         static long fail_at = -1;
@@ -5299,6 +5308,24 @@ static void schedule_pipeline_build(Pipe *pp, bool keep) {
         vk_wd_leave(wm);
 #endif
         return;
+    }
+    if (vk_pipe_cache_only_ok && !sync_shaders()) {  // (en cache: listo ya, sin esperar turno)
+        static uint64_t listos, a_cola, total_ns, max_ns, aviso_ns;
+        uint64_t t0 = plat_now_ns();
+        t_solo_cache = true;
+        t_falta = false;
+        build_pipeline(pp);
+        t_solo_cache = false;
+        uint64_t t1 = plat_now_ns(), dt = t1 - t0;
+        total_ns += dt;
+        if (dt > max_ns) max_ns = dt;
+        if (t_falta) a_cola++; else listos++;
+        if (t1 - aviso_ns >= 2000000000ull) {
+            aviso_ns = t1;
+            LOG("[vk] pcache: %llu al momento, %llu a la cola, %llu ms en total, max %llu us\n", (unsigned long long)listos,
+                (unsigned long long)a_cola, (unsigned long long)(total_ns / 1000000), (unsigned long long)(max_ns / 1000));
+        }
+        if (!t_falta) return;
     }
     run_job(build_pipeline, pp);
 }
