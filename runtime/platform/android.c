@@ -1157,8 +1157,7 @@ void plat_render_follow_clock(void) {
         // (the faster ones only when some cores are held at least 10% below them and they are more than two - not the
         // prime pair alone when cool)
         bool split = best && low && low < best * 9 / 10 && k > 2;
-        const char *abe = getenv("LARECOMP_AB");
-        if (!split && !(abe && strstr(abe, "followclk"))) fast = any;
+        if (!split) fast = any;
         static long last_best, last_low;
         if (best != last_best || low != last_low) {
             static int nlog;
@@ -1171,11 +1170,6 @@ void plat_render_follow_clock(void) {
     if (applied != want) {
         applied = want;
         sched_setaffinity(0, sizeof(cpu_set_t), want ? &fast : &any);
-        static int ultimo = -1;  // (prueba A/B: decir el lado al cambiar)
-        if (ab >= 0 && want != ultimo) {
-            ultimo = want;
-            LOG("[android] followclk lado %d: hilo de render en %d nucleos\n", want, CPU_COUNT(want ? &fast : &any));
-        }
     }
 }
 
