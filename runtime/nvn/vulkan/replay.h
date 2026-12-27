@@ -63,6 +63,7 @@ extern _Atomic uint64_t rp_wpub, rp_rpos;
 extern _Atomic int rp_sleeping;
 extern VkCommandBuffer rp_last_cb;  // (the command buffer the packets went to: other commands into it wait for them)
 extern uint64_t rp_stat_pkts;
+extern __thread uint64_t rp_tls_wait_ns;  // (the time this thread waited for the ring: [lite-espera])
 void rp_wrap(uint32_t idx);
 void rp_wait_space(uint64_t end);
 void rp_wake(void);

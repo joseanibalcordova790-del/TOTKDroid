@@ -23,6 +23,7 @@ bool rp_on;
 uint64_t rp_ring[RP_WORDS];
 uint64_t rp_w, rp_free_end = RP_WORDS;
 __thread char rp_tls_mark;
+__thread uint64_t rp_tls_wait_ns;
 void *rp_owner;
 _Atomic uint64_t rp_wpub, rp_rpos;
 _Atomic int rp_sleeping;
@@ -64,7 +65,9 @@ void rp_wait_space(uint64_t end) {
         if (i > 4096) sched_yield();
     }
     vk_wd_leave(wm);
-    st_space++, st_space_ns += plat_now_ns() - t0;
+    uint64_t ns = plat_now_ns() - t0;
+    st_space++, st_space_ns += ns;
+    rp_tls_wait_ns += ns;
 }
 // The rest of the ring after idx is too short for the next packet: a WRAP word there, and the packet at the start
 void rp_wrap(uint32_t idx) {
@@ -93,6 +96,7 @@ void vk_rp_drain_at(void *ra) {
     vk_wd_leave(wm);
     uint64_t ns = plat_now_ns() - t0;
     st_drains++, st_drain_ns += ns;
+    rp_tls_wait_ns += ns;
     if (log_on) {
         int k = (int)(((uintptr_t)ra >> 2) % 31);
         for (int i = 0; i < 32; i++, k = (k + 1) % 32) {

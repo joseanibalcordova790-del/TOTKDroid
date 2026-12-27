@@ -14,6 +14,9 @@
 #include <string.h>
 #include <time.h>
 #include <sys/stat.h>
+#ifdef __ANDROID__
+#include <sys/resource.h>  // (lite: fault counts)
+#endif
 #include <unistd.h>
 #ifdef __ANDROID__
 #include <errno.h>
@@ -75,7 +78,15 @@ static uint64_t stat_pipe_binds, stat_set_binds;  // (graphics draws: pipelines 
 // LARECOMP_VK_PROF=1: render-thread time per category in the fps log (exec = whole command lists, draw = draw(),
 // sets = descriptor sets incl. cbuf copies, vtx = index scan + vertex copies, submit = vkQueueSubmit2)
 static int prof = -1;
-static bool lite;  // LARECOMP_VK_LITE=1: one [lite] line every 2 s, without the profiler
+static bool lite;  // LARECOMP_VK_LITE=1: [lite] lines every 2 s, without the profiler
+// (lite) thread-local: read by lite_frame on the thread that presents (vk-render), so they are that thread's alone
+enum { LW_FLUSH, LW_RING, LW_WB, LW_SYNC, LW_OTHER, LW_N };
+static __thread uint64_t lt_wait[LW_N];  // GPU waits by cause
+static __thread uint64_t lt_req[3], lt_req_cpu[3], lt_queue;  // render thread's requests (list, present, other) and idle (async.c)
+static VkQueryPool lite_up_qp;  // start of each submission's upload buffer (one query a ring slot)
+static uint64_t lite_gpu_idle, lite_gpu_up, lite_last_end;  // (ticks -> ns) between submissions; in the upload buffers
+static uint64_t lite_last_seq;
+static uint32_t lite_subs, lite_measured;  // finished submissions, and those whose idle before them was measured
 static uint64_t prof_dsw, prof_cbuf, prof_set_hits, prof_set_miss;  // (sets: driver writes, cbuf copies, set cache)
 static uint64_t prof_gcopy;  // (sets: copy mode's global memory tables - gcopy_prepare / gwin_prepare, counted in sets)
 static uint64_t stat_gc_memo_hits;  // (gcopy_prepare: tables reused from the draw before)
@@ -148,6 +159,7 @@ typedef struct {
     VkCommandPool cpool;  // (their own pool, reset whole when the slot is reused - begin_cb)
     VkCommandPool upool;  // (with the replay thread, replay.h: the upload buffer's own - it records while the main one does)
     bool main_begun, upload_begun, ts;  // ts: GPU timestamps written (profiling)
+    bool up_ts;  // (lite) the upload buffer's start timestamp written
     uint64_t seq;
     VkDescriptorPool pools[16];
     int npools, cur_pool;
@@ -436,6 +448,14 @@ static void wait_account(uint64_t ns) {
     pthread_mutex_unlock(&wait_tab_lock);
 }
 
+// (lite) before wait_account, which clears wait_why. fm_on: renderer_flush's wait (whatever its caller named it)
+static void lite_wait_note(uint64_t ns) {
+    const char *w = wait_why;
+    int c = fm_on ? LW_FLUSH : !w ? LW_OTHER : !strcmp(w, "ring slot") ? LW_RING : !strncmp(w, "write-back", 10) ? LW_WB
+            : !strncmp(w, "SyncWait", 8) ? LW_SYNC : LW_OTHER;
+    lt_wait[c] += ns;
+}
+
 static void cq_resolve_done(uint64_t done);
 static void wb_apply(uint64_t done);
 
@@ -488,6 +508,7 @@ void vk_wait_seq(uint64_t seq) {
 #endif
     stat_wait_ns += SDL_GetTicksNS() - t0;
     cum_wait += SDL_GetTicksNS() - t0;
+    if (lite) lite_wait_note(SDL_GetTicksNS() - t0);
     wait_account(SDL_GetTicksNS() - t0);
 #ifdef __ANDROID__
     if (vk_timing_trace_on()) vk_timing_trace_wait(VK_TIMING_TIMELINE, SDL_GetTicksNS() - t0);
@@ -1108,16 +1129,38 @@ static void cq_resolve_done(uint64_t done) {  // every slot whose submission is 
     if (fm_on) fm_gc += m1 - m0, fm_wb += m2 - m1, fm_gm += m3 - m2, fm_ev += fm_cpu() - m3;
 }
 
+// (lite) a finished submission's timestamps; slots are reused oldest first, so they come in submission order. It starts
+// with its upload buffer, if any, then the main one. idle: from the previous one's end - a lower bound, as a start
+// timestamp may be written while the previous submission still runs (then counted as 0)
+static void lite_gpu_slot(const Sub *s, uint64_t main_start, uint64_t end) {
+    double ns = g_vk.props.limits.timestampPeriod;
+    uint64_t start = main_start, up = 0;
+    if (s->up_ts && lite_up_qp &&
+        vkGetQueryPoolResults(g_vk.dev, lite_up_qp, (uint32_t)cur_sub, 1, sizeof up, &up, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && up < main_start) {
+        start = up;
+        lite_gpu_up += (uint64_t)((double)(main_start - up) * ns);
+    }
+    if (s->seq == lite_last_seq + 1) {
+        lite_measured++;
+        if (start > lite_last_end) lite_gpu_idle += (uint64_t)((double)(start - lite_last_end) * ns);
+    }
+    lite_last_seq = s->seq;
+    lite_last_end = end;
+}
+
 static Sub *sub(void) {
     Sub *s = &subs[cur_sub];
     if (s->seq != submit_seq + 1) {  // slot reused: its previous submission must be done
         wait_why = "ring slot";
         vk_wait_seq(s->seq);
         cq_resolve_done(s->seq);
+        if (lite && s->seq) lite_subs++;  // (the slot had a submission; lite_gpu_slot counts the measured ones)
         if (s->ts) {  // (profiling) GPU time of that submission
             uint64_t t[2];
-            if (vkGetQueryPoolResults(g_vk.dev, prof_qp, (uint32_t)cur_sub * 2, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && t[1] > t[0])
+            if (vkGetQueryPoolResults(g_vk.dev, prof_qp, (uint32_t)cur_sub * 2, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && t[1] > t[0]) {
                 prof_gpu += (uint64_t)((double)(t[1] - t[0]) * g_vk.props.limits.timestampPeriod);
+                if (lite) lite_gpu_slot(s, t[0], t[1]);
+            }
             s->ts = false;
         }
         uint64_t t0 = drvt_t0();
@@ -1129,7 +1172,7 @@ static Sub *sub(void) {
         drvt_add(DT_RESET_CMD, t0);
         s->cur_pool = 0;
         s->seq = submit_seq + 1;
-        s->main_begun = s->upload_begun = false;
+        s->main_begun = s->upload_begun = s->up_ts = false;
     }
     return s;
 }
@@ -1227,6 +1270,11 @@ VkCommandBuffer vk_upload_cmd(void) {
     Sub *s = sub();
     if (!s->upload_begun) {
         begin_cb(s, &s->upload, &s->upload_begun);
+        if (lite && lite_up_qp) {
+            vkCmdResetQueryPool(s->upload, lite_up_qp, (uint32_t)cur_sub, 1);
+            vkCmdWriteTimestamp2(s->upload, VK_PIPELINE_STAGE_2_NONE, lite_up_qp, (uint32_t)cur_sub);
+            s->up_ts = true;
+        }
         // after everything submitted before it: a submission's commands may start while the previous one's still run,
         // and these copies overwrite what those may read (textures being replaced, vertex cache pages)
         upload_begin_barrier(s->upload);
@@ -2466,6 +2514,67 @@ uint32_t nvn_window_origin(void);
 uint32_t nvn_depth_mode(void);
 bool renderer_origin_lower_left(void) { return nvn_window_origin() == 0; }
 
+#ifdef __ANDROID__
+// (lite) VmRSS / VmSwap of the process, MB
+static void lite_mem(unsigned long *rss, unsigned long *swap) {
+    char l[128];
+    *rss = *swap = 0;
+    FILE *f = fopen("/proc/self/status", "r");
+    if (!f) return;
+    while (fgets(l, sizeof l, f)) {
+        if (!strncmp(l, "VmRSS:", 6)) *rss = strtoul(l + 6, NULL, 10) / 1024;
+        else if (!strncmp(l, "VmSwap:", 7)) *swap = strtoul(l + 7, NULL, 10) / 1024;
+    }
+    fclose(f);
+}
+// (lite) time this thread waited on a run queue for a CPU, ns (0: the kernel doesn't say)
+static uint64_t lite_run_delay(void) {
+    unsigned long long run = 0, delay = 0;
+    FILE *f = fopen("/proc/thread-self/schedstat", "r");
+    if (!f) return 0;
+    if (fscanf(f, "%llu %llu", &run, &delay) != 2) delay = 0;
+    fclose(f);
+    return delay;
+}
+// (lite) the second to fourth lines: where the presenting thread's frame went. frame = lists + present + other requests
+// + idle (waiting for the game's next one) + rest; the GPU and replay waits are inside lists and present
+static void lite_detail(double frame_ms, uint64_t dt_ns, double k, uint64_t cum_wait_now) {
+    static uint64_t l_req[3], l_req_cpu[3], l_queue, l_wait[LW_N], l_cum, l_replay, l_idle, l_up, l_delay;
+    static long l_flt, l_tflt;
+    static uint32_t l_subs, l_measured;
+    static bool ready;
+    uint64_t replay = rp_tls_wait_ns, delay = lite_run_delay();
+    struct rusage ru = {0}, tru = {0};
+    getrusage(RUSAGE_SELF, &ru);
+#ifdef RUSAGE_THREAD
+    getrusage(RUSAGE_THREAD, &tru);
+#endif
+    unsigned long rss, swap;
+    lite_mem(&rss, &swap);
+    if (ready) {
+        double req[3], cpu[3], w[LW_N], mine = 0;
+        for (int i = 0; i < 3; i++) req[i] = (lt_req[i] - l_req[i]) / k, cpu[i] = (lt_req_cpu[i] - l_req_cpu[i]) / k;
+        for (int i = 0; i < LW_N; i++) w[i] = (lt_wait[i] - l_wait[i]) / k, mine += w[i];
+        double queue = (lt_queue - l_queue) / k, others = (cum_wait_now - l_cum) / k - mine, secs = dt_ns / 1e9;
+        LOG("[lite-frame] ms: %.2f = listas %.2f (cpu %.2f) + present %.2f (cpu %.2f) + otros pedidos %.2f + espera lista %.2f + resto %.2f\n",
+            frame_ms, req[0], cpu[0], req[1], cpu[1], req[2], queue, frame_ms - req[0] - req[1] - req[2] - queue);
+        LOG("[lite-espera] ms/frame: gpu flush %.2f ring %.2f writeback %.2f syncwait %.2f otra %.2f | replay %.2f | cola de cpu %.2f | gpu otros hilos %.2f\n",
+            w[LW_FLUSH], w[LW_RING], w[LW_WB], w[LW_SYNC], w[LW_OTHER], (replay - l_replay) / k, (delay - l_delay) / k,
+            others > 0 ? others : 0.0);
+        LOG("[lite-gpu] ms/frame: parada entre envios %.2f, subidas %.2f (envios %u, sin medir %u) | rss %lu MB swap %lu MB, fallos mayores %.0f/s (render %.0f/s)\n",
+            (lite_gpu_idle - l_idle) / k, (lite_gpu_up - l_up) / k, lite_subs - l_subs,
+            (lite_subs - l_subs) - (lite_measured - l_measured), rss, swap,
+            (ru.ru_majflt - l_flt) / secs, (tru.ru_majflt - l_tflt) / secs);
+    }
+    ready = true;
+    for (int i = 0; i < 3; i++) l_req[i] = lt_req[i], l_req_cpu[i] = lt_req_cpu[i];
+    for (int i = 0; i < LW_N; i++) l_wait[i] = lt_wait[i];
+    l_queue = lt_queue, l_cum = cum_wait_now, l_replay = replay, l_delay = delay;
+    l_idle = lite_gpu_idle, l_up = lite_gpu_up, l_subs = lite_subs, l_measured = lite_measured;
+    l_flt = ru.ru_majflt, l_tflt = tru.ru_majflt;
+}
+#endif
+
 // (LARECOMP_VK_LITE) called once per presented frame. cpu: CPU time inside backend_execute. gpu: timestamps of each
 // submission's main command buffer (not the upload one), read when its ring slot is reused. wait: every thread's
 // vk_wait_seq, added up. mhz: each CPU cluster's clock when the line is written.
@@ -2489,13 +2598,31 @@ static void lite_frame(void) {
         LOG("[lite] fps %.1f | ms/frame: cpu render %.2f gpu %.2f espera gpu %.2f | mhz%s\n",
             frames * 1e9 / (double)(now - at), (cpu - l_cpu) / k, (gpu - l_gpu) / k, (wait - l_wait) / k, mhz[0] ? mhz : " n/a");
     }
+#ifdef __ANDROID__
+    lite_detail(at ? (now - at) / (1e6 * (double)frames) : 0, at ? now - at : 1, at ? 1e6 * (double)frames : 1, wait);
+#endif
     at = now, frames = 0, l_cpu = cpu, l_gpu = gpu, l_wait = wait;
 }
+
+#ifdef __ANDROID__
+bool vk_lite_on(void) { return lite; }
+// async.c, on the render thread, after each request (kind: 0 list, 1 present, 2 other). The frame's line is written
+// after the present's own time is added, so the parts and the frame cover the same interval
+void vk_lite_req(int kind, uint64_t ns, uint64_t cpu_ns, uint64_t queue_ns) {
+    lt_req[kind] += ns, lt_req_cpu[kind] += cpu_ns, lt_queue += queue_ns;
+    if (kind == 1) lite_frame();
+}
+#endif
 
 // (LARECOMP_VK_PROF) called once per presented frame: frames over 50 ms are logged with where their time went.
 // present_ns: time in backend_present's acquire/blit/present.
 void vk_prof_frame(uint64_t frame, uint64_t present_ns) {
+#ifdef __ANDROID__
+    extern bool vk_async_on(void);
+    if (lite && !vk_async_on()) lite_frame();  // (with the render thread: vk_lite_req calls it)
+#else
     if (lite) lite_frame();
+#endif
     if (!prof) return;
     static uint64_t last_t, l_exec, l_wait, l_draws, l_subs;
     uint64_t now = SDL_GetTicksNS();
@@ -2710,6 +2837,8 @@ void vk_exec_init(void) {
         prof_up_ns = 0;
         VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = SUBS * 2};
         if (vkCreateQueryPool(g_vk.dev, &qi, NULL, &prof_qp) != VK_SUCCESS) prof_qp = VK_NULL_HANDLE;
+        qi.queryCount = SUBS;
+        if (lite && vkCreateQueryPool(g_vk.dev, &qi, NULL, &lite_up_qp) != VK_SUCCESS) lite_up_qp = VK_NULL_HANDLE;
     }
     st_defaults();
 }

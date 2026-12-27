@@ -80,6 +80,9 @@ static uint64_t render_cpu_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+bool vk_lite_on(void);  // exec.c (LARECOMP_VK_LITE: where the render thread's frame goes)
+void vk_lite_req(int kind, uint64_t ns, uint64_t cpu_ns, uint64_t queue_ns);
+
 static void *render_main(void *arg) {
     (void)arg;
     vk_fp_thread("vk-render");  // (made from a game thread: its FPCR - vk_fpenv.h)
@@ -96,12 +99,15 @@ static void *render_main(void *arg) {
     pthread_mutex_lock(&q_lock);
     for (;;) {
         if (q_head == q_tail) vk_wd_set(WD_R_WAIT_GAME, 0);  // (freeze watchdog: where this thread is; from BOTWRecomp 3f9d546)
+        bool lt = vk_lite_on();
+        uint64_t lq = lt ? plat_now_ns() : 0;
         while (q_head == q_tail) pthread_cond_wait(&q_more, &q_lock);
+        if (lt) lq = plat_now_ns() - lq;
         Req r = q[q_head % QN];
         pthread_mutex_unlock(&q_lock);
         vk_wd_set(r.type == REQ_EXEC ? WD_R_TRANSLATE : r.type == REQ_PRESENT ? WD_R_PRESENT_REQ : r.type == REQ_FENCE ? WD_R_FENCE_REQ
                   : WD_R_CALL_REQ, r.id);  // (REQ_TEXREG: the texture batch, shown as a call)
-        uint64_t t0 = plat_now_ns(), cpu0 = cpu_timing ? render_cpu_ns() : 0;
+        uint64_t t0 = plat_now_ns(), cpu0 = cpu_timing ? render_cpu_ns() : 0, lc = lt ? render_cpu_ns() : 0;
         extern void vk_tl(const char *what, uint64_t a, uint64_t b);  // (exec.c: LARECOMP_FRAME_TIMELINE)
         extern void nvn_texreg_apply(void *batch);  // (objects.c)
         if (r.type == REQ_TEXREG) nvn_texreg_apply(r.p);
@@ -115,6 +121,7 @@ static void *render_main(void *arg) {
         uint64_t elapsed = plat_now_ns() - t0;
         frame_cpu += cpu_timing ? render_cpu_ns() - cpu0 : elapsed;
         frame_work += elapsed;
+        if (lt) vk_lite_req(r.type == REQ_EXEC ? 0 : r.type == REQ_PRESENT ? 1 : 2, elapsed, render_cpu_ns() - lc, lq);
         if (r.type == REQ_PRESENT) {
             __atomic_store_n(&last_frame_work, frame_work, __ATOMIC_RELAXED);
             extern void plat_render_work(uint64_t work_ns, uint64_t target_ns);
