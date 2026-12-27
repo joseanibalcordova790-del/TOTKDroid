@@ -87,6 +87,18 @@ static VkQueryPool lite_up_qp;  // start of each submission's upload buffer (one
 static uint64_t lite_gpu_idle, lite_gpu_up, lite_last_end;  // (ticks -> ns) between submissions; in the upload buffers
 static uint64_t lite_last_seq;
 static uint32_t lite_subs, lite_measured;  // finished submissions, and those whose idle before them was measured
+// (lite) what blocks a thread outside the GPU waits above: the two locks (only when contended), gcopy's helper, the
+// submit call; and gcopy_retire's time, this thread's and every thread's
+enum { LL_GC, LL_CQ };
+static __thread uint64_t lt_lock[2], lt_gcm, lt_submit, lt_retire;
+static _Atomic uint64_t lite_retire_all;
+static void lite_lock(pthread_mutex_t *m, int which) {
+    if (!lite) { pthread_mutex_lock(m); return; }
+    if (!pthread_mutex_trylock(m)) return;
+    uint64_t t0 = SDL_GetTicksNS();
+    pthread_mutex_lock(m);
+    lt_lock[which] += SDL_GetTicksNS() - t0;
+}
 static uint64_t prof_dsw, prof_cbuf, prof_set_hits, prof_set_miss;  // (sets: driver writes, cbuf copies, set cache)
 static uint64_t prof_gcopy;  // (sets: copy mode's global memory tables - gcopy_prepare / gwin_prepare, counted in sets)
 static uint64_t stat_gc_memo_hits;  // (gcopy_prepare: tables reused from the draw before)
@@ -1083,7 +1095,7 @@ static void event_signal(const CmdRec *r) {  // SignalEvent(event, mode, locatio
             (unsigned long long)vk_pending_seq());
     if (!addr || (uint64_t)(uintptr_t)addr < GUEST_LO || (uint64_t)(uintptr_t)addr >= GUEST_HI) return;
     vk_cmd();  // (the submission these commands go into: vk_pending_seq)
-    pthread_mutex_lock(&cq_lock);
+    lite_lock(&cq_lock, LL_CQ);
     if (ev_tail - ev_head == 512) {  // (full: the oldest now, as if its submission were done)
         EventWrite *e = &ev_pend[ev_head++ % 512];
         __atomic_store_n(e->addr, e->add ? *e->addr + e->value : e->value, __ATOMIC_RELEASE);
@@ -1093,7 +1105,7 @@ static void event_signal(const CmdRec *r) {  // SignalEvent(event, mode, locatio
 }
 // nvnEventGetValue (objects.c): events of submissions the GPU has finished since anything waited, written now
 void renderer_events_poll(void) {
-    pthread_mutex_lock(&cq_lock);
+    lite_lock(&cq_lock, LL_CQ);
     bool any = ev_head != ev_tail;
     pthread_mutex_unlock(&cq_lock);
     if (any) cq_resolve_done(vk_completed_seq());
@@ -1111,7 +1123,7 @@ static void cq_resolve_done(uint64_t done) {  // every slot whose submission is 
     uint64_t m2 = fm_on ? fm_cpu() : 0;
     gmem_invalidate_done(done);
     uint64_t m3 = fm_on ? fm_cpu() : 0;
-    pthread_mutex_lock(&cq_lock);
+    lite_lock(&cq_lock, LL_CQ);
     events_apply(done);
 #ifdef __ANDROID__
     for (;;) {  // oldest first
@@ -1247,7 +1259,7 @@ static VkCommandBuffer vk_cmd_rp(void) {
                                             .queryCount = CQ_QUERIES};
                 if (vkCreateQueryPool(g_vk.dev, &qi, NULL, &q->pool) != VK_SUCCESS) q->pool = VK_NULL_HANDLE;
             }
-            pthread_mutex_lock(&cq_lock);
+            lite_lock(&cq_lock, LL_CQ);
             q->n = 0;  // (resolved when the slot was freed: sub())
             q->seq = s->seq;
             pthread_mutex_unlock(&cq_lock);
@@ -1474,7 +1486,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     // needs too: TOTK's counters are frozen, mode 1, and without it the scale only probed upwards blind)
     if ((vk_counter_mode() == 2 || (g_settings.res_mode == RES_DYNAMIC && vk_dyn_gpu_time())) && cq[cur_sub].pool) {
         vkCmdWriteTimestamp2(s->main, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, cq[cur_sub].pool, CQ_MAX + 1);
-        pthread_mutex_lock(&cq_lock);
+        lite_lock(&cq_lock, LL_CQ);
         cq[cur_sub].ts = true;
         cq[cur_sub].presentation = wait != VK_NULL_HANDLE || signal != VK_NULL_HANDLE;
         pthread_mutex_unlock(&cq_lock);
@@ -1522,8 +1534,9 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
         WdMark wd_mark = vk_wd_enter(WD_R_SUBMIT, submit_seq + 1);  // (freeze watchdog; seq_fence_for may wait inside it)
 #endif
         VkFence sfence = seq_fence_for(submit_seq + 1);  // (the waiter thread's)
-        uint64_t ts = drvt_t0();
+        uint64_t ts = drvt_t0(), ls = lite ? SDL_GetTicksNS() : 0;
         VkResult sr = vkQueueSubmit2(g_vk.queue, 1, &si, sfence);
+        if (lite) lt_submit += SDL_GetTicksNS() - ls;
         drvt_add(DT_SUBMIT, ts);
 #ifdef __ANDROID__
         vk_wd_leave(wd_mark);
@@ -2538,10 +2551,11 @@ static uint64_t lite_run_delay(void) {
 }
 // (lite) the second to fourth lines: where the presenting thread's frame went. frame = lists + present + other requests
 // + idle (waiting for the game's next one) + rest; the GPU and replay waits are inside lists and present
-static void lite_detail(double frame_ms, uint64_t dt_ns, double k, uint64_t cum_wait_now) {
+static void lite_detail(double frame_ms, uint64_t dt_ns, double k, uint64_t cum_wait_now, const char *tag) {
     static uint64_t l_req[3], l_req_cpu[3], l_queue, l_wait[LW_N], l_cum, l_replay, l_idle, l_up, l_delay;
     static long l_flt, l_tflt;
     static uint32_t l_subs, l_measured;
+    static uint64_t l_lock[2], l_gcm, l_submit, l_retire, l_retire_all;
     static bool ready;
     uint64_t replay = rp_tls_wait_ns, delay = lite_run_delay();
     struct rusage ru = {0}, tru = {0};
@@ -2551,20 +2565,23 @@ static void lite_detail(double frame_ms, uint64_t dt_ns, double k, uint64_t cum_
 #endif
     unsigned long rss, swap;
     lite_mem(&rss, &swap);
+    uint64_t retire_all = atomic_load_explicit(&lite_retire_all, memory_order_relaxed);
     if (ready) {
         double req[3], cpu[3], w[LW_N], mine = 0;
         for (int i = 0; i < 3; i++) req[i] = (lt_req[i] - l_req[i]) / k, cpu[i] = (lt_req_cpu[i] - l_req_cpu[i]) / k;
         for (int i = 0; i < LW_N; i++) w[i] = (lt_wait[i] - l_wait[i]) / k, mine += w[i];
         double queue = (lt_queue - l_queue) / k, others = (cum_wait_now - l_cum) / k - mine, secs = dt_ns / 1e9;
-        LOG("[lite-frame] ms: %.2f = listas %.2f (cpu %.2f) + present %.2f (cpu %.2f) + otros pedidos %.2f + espera lista %.2f + resto %.2f\n",
-            frame_ms, req[0], cpu[0], req[1], cpu[1], req[2], queue, frame_ms - req[0] - req[1] - req[2] - queue);
-        LOG("[lite-espera] ms/frame: gpu flush %.2f ring %.2f writeback %.2f syncwait %.2f otra %.2f | replay %.2f | cola de cpu %.2f | gpu otros hilos %.2f\n",
+        LOG("[lite-frame] ms: %.2f = listas %.2f (cpu %.2f) + present %.2f (cpu %.2f) + otros pedidos %.2f + espera lista %.2f + resto %.2f%s\n",
+            frame_ms, req[0], cpu[0], req[1], cpu[1], req[2], queue, frame_ms - req[0] - req[1] - req[2] - queue, tag);
+        LOG("[lite-espera] ms/frame: gpu flush %.2f ring %.2f writeback %.2f syncwait %.2f otra %.2f | replay %.2f | cola de cpu %.2f | gpu otros hilos %.2f | candado gc %.2f cq %.2f ayudante gcm %.2f submit %.2f | retirada gcopy: render %.2f otros hilos %.2f%s\n",
             w[LW_FLUSH], w[LW_RING], w[LW_WB], w[LW_SYNC], w[LW_OTHER], (replay - l_replay) / k, (delay - l_delay) / k,
-            others > 0 ? others : 0.0);
-        LOG("[lite-gpu] ms/frame: parada entre envios %.2f, subidas %.2f (envios %u, sin medir %u) | rss %lu MB swap %lu MB, fallos mayores %.0f/s (render %.0f/s)\n",
+            others > 0 ? others : 0.0, (lt_lock[LL_GC] - l_lock[LL_GC]) / k, (lt_lock[LL_CQ] - l_lock[LL_CQ]) / k,
+            (lt_gcm - l_gcm) / k, (lt_submit - l_submit) / k, (lt_retire - l_retire) / k,
+            ((retire_all - l_retire_all) - (double)(lt_retire - l_retire)) / k, tag);
+        LOG("[lite-gpu] ms/frame: parada entre envios %.2f, subidas %.2f (envios %u, sin medir %u) | rss %lu MB swap %lu MB, fallos mayores %.0f/s (render %.0f/s)%s\n",
             (lite_gpu_idle - l_idle) / k, (lite_gpu_up - l_up) / k, lite_subs - l_subs,
             (lite_subs - l_subs) - (lite_measured - l_measured), rss, swap,
-            (ru.ru_majflt - l_flt) / secs, (tru.ru_majflt - l_tflt) / secs);
+            (ru.ru_majflt - l_flt) / secs, (tru.ru_majflt - l_tflt) / secs, tag);
     }
     ready = true;
     for (int i = 0; i < 3; i++) l_req[i] = lt_req[i], l_req_cpu[i] = lt_req_cpu[i];
@@ -2572,6 +2589,8 @@ static void lite_detail(double frame_ms, uint64_t dt_ns, double k, uint64_t cum_
     l_queue = lt_queue, l_cum = cum_wait_now, l_replay = replay, l_delay = delay;
     l_idle = lite_gpu_idle, l_up = lite_gpu_up, l_subs = lite_subs, l_measured = lite_measured;
     l_flt = ru.ru_majflt, l_tflt = tru.ru_majflt;
+    l_lock[LL_GC] = lt_lock[LL_GC], l_lock[LL_CQ] = lt_lock[LL_CQ];
+    l_gcm = lt_gcm, l_submit = lt_submit, l_retire = lt_retire, l_retire_all = retire_all;
 }
 #endif
 
@@ -2579,9 +2598,13 @@ static void lite_detail(double frame_ms, uint64_t dt_ns, double k, uint64_t cum_
 // submission's main command buffer (not the upload one), read when its ring slot is reused. wait: every thread's
 // vk_wait_seq, added up. mhz: each CPU cluster's clock when the line is written.
 static void lite_frame(void) {
-    static uint64_t at, frames, l_cpu, l_gpu, l_wait;
+    static uint64_t at, frames, l_cpu, l_gpu, l_wait, l_lite_draws;
+    static int win_side = -1;  // (LARECOMP_AB's side of the frames in the window; -1: not under test)
     uint64_t now = SDL_GetTicksNS();
-    if (at && (++frames, now - at < 2000000000ull)) return;
+    int side = AB(NULL);  // (of the frames after this present)
+    if (at && (++frames, now - at < 2000000000ull && side == win_side)) return;
+    char tag[40] = "";
+    if (at && win_side >= 0) snprintf(tag, sizeof tag, " | ab %d (%llu frames)", win_side, (unsigned long long)frames);
     uint64_t cpu = prof_exec_cpu_ns, gpu = prof_gpu, wait = cum_wait;
     if (at) {
         char mhz[192] = "";
@@ -2595,12 +2618,15 @@ static void lite_frame(void) {
             fclose(f);
         }
         double k = 1e6 * (double)frames;
-        LOG("[lite] fps %.1f | ms/frame: cpu render %.2f gpu %.2f espera gpu %.2f | mhz%s\n",
-            frames * 1e9 / (double)(now - at), (cpu - l_cpu) / k, (gpu - l_gpu) / k, (wait - l_wait) / k, mhz[0] ? mhz : " n/a");
+        LOG("[lite] fps %.1f | ms/frame: cpu render %.2f gpu %.2f espera gpu %.2f | mhz%s | draws %.0f%s\n",
+            frames * 1e9 / (double)(now - at), (cpu - l_cpu) / k, (gpu - l_gpu) / k, (wait - l_wait) / k, mhz[0] ? mhz : " n/a",
+            (double)(cum_draws - l_lite_draws) / (double)frames, tag);
     }
 #ifdef __ANDROID__
-    lite_detail(at ? (now - at) / (1e6 * (double)frames) : 0, at ? now - at : 1, at ? 1e6 * (double)frames : 1, wait);
+    lite_detail(at ? (now - at) / (1e6 * (double)frames) : 0, at ? now - at : 1, at ? 1e6 * (double)frames : 1, wait, tag);
 #endif
+    win_side = side;
+    l_lite_draws = cum_draws;
     at = now, frames = 0, l_cpu = cpu, l_gpu = gpu, l_wait = wait;
 }
 
@@ -8286,10 +8312,12 @@ static int gcm_plan(uint64_t lagged) {
     pthread_cond_signal(&gcm_go);
     pthread_mutex_unlock(&gcm_m);
     gcm_work();
+    uint64_t g0 = lite ? SDL_GetTicksNS() : 0;
     pthread_mutex_lock(&gcm_m);
     gcm_open = 0;
     while (gcm_busy) pthread_cond_wait(&gcm_end, &gcm_m);
     pthread_mutex_unlock(&gcm_m);
+    if (lite) lt_gcm += SDL_GetTicksNS() - g0;
     return 1;
 }
 
@@ -8300,8 +8328,9 @@ static void gcopy_retire(uint64_t done) {
         if (lag < 0) lag = getenv("LARECOMP_GC_LAG") ? atoi(getenv("LARECOMP_GC_LAG")) : 0;
         lagged = lag && done > (uint64_t)lag ? done - (uint64_t)lag : lag ? 0 : done;
     }
-    pthread_mutex_lock(&gc_lock);
+    lite_lock(&gc_lock, LL_GC);
     uint64_t w0 = fm_on ? plat_now_ns() : 0;
+    uint64_t r0 = lite ? SDL_GetTicksNS() : 0;
     int mt = gcm_plan(lagged);
     uint32_t pg = 0;  // (primera pagina de esta entrada en gcm_clean)
     int k = 0;
@@ -8356,6 +8385,11 @@ static void gcopy_retire(uint64_t done) {
     }
     gc_nback = k;
     if (fm_on) fm_gcw += plat_now_ns() - w0;
+    if (lite) {
+        uint64_t ns = SDL_GetTicksNS() - r0;
+        lt_retire += ns;
+        atomic_fetch_add_explicit(&lite_retire_all, ns, memory_order_relaxed);
+    }
     pthread_mutex_unlock(&gc_lock);
 }
 
@@ -8522,7 +8556,7 @@ static void gres_sync(GaRes *e) {
         // (a write-back landing on another thread - an event poll, the present - moves guest memory and the shadow
         // together under the lock: blocks it has made equal meanwhile aren't the CPU's. The first run of different ones
         // now; the loop goes on from its end)
-        pthread_mutex_lock(&gc_lock);
+        lite_lock(&gc_lock, LL_GC);
         uint64_t s1 = s0, e1 = s0 + n;
         while (s1 < e1 && !memcmp(g + s1, e->shadow + s1, 256)) s1 += 256;
         uint64_t e0 = s1;
@@ -8567,7 +8601,7 @@ static void gres_sync(GaRes *e) {
 // submission is done and no write-back still points into it (gc_back).
 static bool ga_backs_into(uint64_t off, uint64_t len) {  // (a write-back still to come reads arena [off, off + len))
     bool any = false;
-    pthread_mutex_lock(&gc_lock);
+    lite_lock(&gc_lock, LL_GC);
     for (int i = 0; i < gc_nback && !any; i++) {
         uint64_t s = (uint64_t)(gc_back[i].src - ga_ptr);
         any = s < off + len && off < s + gc_back[i].len;
@@ -8673,7 +8707,7 @@ static GaRes *gres_get(uint64_t lo, uint64_t hi, bool create) {
             n->stored |= e->stored;
             // (the write-backs still to land move to the new slot's shadow: on the old one, landing left the new slot's
             // range looking written by the CPU, and the next gres_sync put those bytes over newer stores)
-            pthread_mutex_lock(&gc_lock);
+            lite_lock(&gc_lock, LL_GC);
             uint64_t el = e->hi - e->lo, at_n = e->lo - ulo;
             memcpy(shadow + at_n, e->shadow, el);
             memcpy(bseq + at_n / 256, e->bseq, (el + 255) / 256 * sizeof *bseq);
@@ -8917,7 +8951,7 @@ static bool gres_prepare(const GcRange *r, int m, bool store) {
             // and back into guest memory once done, as on Turnip (where the GPU writes the heap itself): the game
             // also reads what its compute shaders wrote as uniform buffers, vertices and textures, which come from
             // guest memory (gcopy_retire, at the game's waits)
-            pthread_mutex_lock(&gc_lock);
+            lite_lock(&gc_lock, LL_GC);
             const uint8_t *bs = ga_ptr + e->off + (lo - e->lo);
             append_resident_writeback((GcBack){.src = bs, .addr = HEAP_BASE + lo, .len = hi - lo, .seq = vk_pending_seq(),
                 .shadow = e->shadow + (lo - e->lo), .bseq = e->bseq + (lo - e->lo) / 256, .wseq = e->wseq + (lo - e->lo) / 4});
@@ -8967,7 +9001,7 @@ static VkDescriptorBufferInfo gmiss_info(void) {
 
 static void gres_reset(void) {
     gres_gen++;
-    pthread_mutex_lock(&gc_lock);
+    lite_lock(&gc_lock, LL_GC);
     for (int i = 0; i < gc_nback; i++) free(gc_back[i].pre);
     free(gc_back);
     gc_back = NULL;
@@ -9205,7 +9239,7 @@ static void gcopy_prepare_(unsigned stage_mask, bool store) {
             uint8_t *pre = whole ? NULL : malloc(len);
             if (pre) memcpy(pre, (const uint8_t *)gc_span.ptr + off, len);
             if (!whole && !pre) FATAL("cannot preserve original GPU writeback bytes\n");
-            pthread_mutex_lock(&gc_lock);
+            lite_lock(&gc_lock, LL_GC);
             append_writeback((GcBack){.src = (const uint8_t *)gc_span.ptr + off, .addr = HEAP_BASE + r[i].lo,
                                       .len = len, .seq = seq, .pre = pre});
             pthread_mutex_unlock(&gc_lock);
@@ -12517,7 +12551,8 @@ void renderer_save_texture_tex(TexBackend *b, const char *path) {
 // read in place), sgsr (Snapdragon GSR 1 for the scene instead of the setting's upscaler), nobarrier (no barrier at
 // the start of a pass: unsafe, what they cost), copy (feedback copies instead of in-place reads), chunk (submissions
 // every 0.5 ms of translation instead of LARECOMP_VK_CHUNK_US), nosubmit (neither the long-pass split nor the chunks),
-// sgsrfetch (the scene upscale's SGSR 1 with texelFetch, as on Turnip). -1: not under test.
+// sgsrfetch (the scene upscale's SGSR 1 with texelFetch, as on Turnip), noflush (the CPU buffer copy doesn't wait for
+// the GPU: stale bytes, a ceiling measurement; the [lite] lines are cut at each switch). -1: not under test.
 int vk_ab(const char *what) {
     int n = ab_n;
     static char w[32];
@@ -12896,7 +12931,7 @@ static void exec_list(uint64_t handle, int depth) {
             if (mode == 2 && type == 0) {  // (type 0: timestamp)
                 VkCommandBuffer cb = vk_cmd();  // (first: may begin the buffer, which resets the slot's queries)
                 CounterQ *q = &cq[cur_sub];
-                pthread_mutex_lock(&cq_lock);
+                lite_lock(&cq_lock, LL_CQ);
                 if (q->pool && q->n < CQ_MAX) {
                     vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, q->pool, q->n);
 #ifdef __ANDROID__
@@ -12976,7 +13011,7 @@ static void exec_list(uint64_t handle, int depth) {
                     break;
                 }
             }
-            if (!getenv("LARECOMP_BUFCOPY_NOFLUSH")) renderer_flush();
+            if (AB("noflush") != 1 && !getenv("LARECOMP_BUFCOPY_NOFLUSH")) renderer_flush();
             memmove((void *)(uintptr_t)r->x[1], (void *)(uintptr_t)r->x[0], r->x[2]);
             break;
         default: break;
