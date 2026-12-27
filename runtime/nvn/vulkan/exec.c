@@ -75,6 +75,7 @@ static uint64_t stat_pipe_binds, stat_set_binds;  // (graphics draws: pipelines 
 // LARECOMP_VK_PROF=1: render-thread time per category in the fps log (exec = whole command lists, draw = draw(),
 // sets = descriptor sets incl. cbuf copies, vtx = index scan + vertex copies, submit = vkQueueSubmit2)
 static int prof = -1;
+static bool lite;  // LARECOMP_VK_LITE=1: one [lite] line every 2 s, without the profiler
 static uint64_t prof_dsw, prof_cbuf, prof_set_hits, prof_set_miss;  // (sets: driver writes, cbuf copies, set cache)
 static uint64_t prof_gcopy;  // (sets: copy mode's global memory tables - gcopy_prepare / gwin_prepare, counted in sets)
 static uint64_t stat_gc_memo_hits;  // (gcopy_prepare: tables reused from the draw before)
@@ -1213,7 +1214,7 @@ static VkCommandBuffer vk_cmd_rp(void) {
 #endif
         }
         gp_mark(s->main, "(submission start; includes GPU idle before it)");
-        if (prof && prof_qp) {
+        if ((prof || lite) && prof_qp) {
             vkCmdResetQueryPool(s->main, prof_qp, (uint32_t)cur_sub * 2, 2);
             vkCmdWriteTimestamp2(s->main, VK_PIPELINE_STAGE_2_NONE, prof_qp, (uint32_t)cur_sub * 2);
             s->ts = true;
@@ -2465,9 +2466,36 @@ uint32_t nvn_window_origin(void);
 uint32_t nvn_depth_mode(void);
 bool renderer_origin_lower_left(void) { return nvn_window_origin() == 0; }
 
+// (LARECOMP_VK_LITE) called once per presented frame. cpu: CPU time inside backend_execute. gpu: timestamps of each
+// submission's main command buffer (not the upload one), read when its ring slot is reused. wait: every thread's
+// vk_wait_seq, added up. mhz: each CPU cluster's clock when the line is written.
+static void lite_frame(void) {
+    static uint64_t at, frames, l_cpu, l_gpu, l_wait;
+    uint64_t now = SDL_GetTicksNS();
+    if (at && (++frames, now - at < 2000000000ull)) return;
+    uint64_t cpu = prof_exec_cpu_ns, gpu = prof_gpu, wait = cum_wait;
+    if (at) {
+        char mhz[192] = "";
+        size_t o = 0;
+        for (int i = 0; i < 16 && o < sizeof mhz - 24; i++) {
+            char path[80], val[24] = "";
+            snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/policy%d/scaling_cur_freq", i);
+            FILE *f = fopen(path, "r");
+            if (!f) continue;
+            if (fgets(val, sizeof val, f)) o += (size_t)snprintf(mhz + o, sizeof mhz - o, " p%d:%lu", i, strtoul(val, NULL, 10) / 1000);
+            fclose(f);
+        }
+        double k = 1e6 * (double)frames;
+        LOG("[lite] fps %.1f | ms/frame: cpu render %.2f gpu %.2f espera gpu %.2f | mhz%s\n",
+            frames * 1e9 / (double)(now - at), (cpu - l_cpu) / k, (gpu - l_gpu) / k, (wait - l_wait) / k, mhz[0] ? mhz : " n/a");
+    }
+    at = now, frames = 0, l_cpu = cpu, l_gpu = gpu, l_wait = wait;
+}
+
 // (LARECOMP_VK_PROF) called once per presented frame: frames over 50 ms are logged with where their time went.
 // present_ns: time in backend_present's acquire/blit/present.
 void vk_prof_frame(uint64_t frame, uint64_t present_ns) {
+    if (lite) lite_frame();
     if (!prof) return;
     static uint64_t last_t, l_exec, l_wait, l_draws, l_subs;
     uint64_t now = SDL_GetTicksNS();
@@ -2666,6 +2694,8 @@ static void st_defaults(void) {
 
 void vk_exec_init(void) {
     prof = getenv("LARECOMP_VK_PROF") != NULL;
+    const char *le = getenv("LARECOMP_VK_LITE");
+    lite = !prof && le && atoi(le) != 0;
 #ifdef __ANDROID__
     extern void vk_memfd_probe(void);
     vk_memfd_probe();  // (LARECOMP_MEMFD_PROBE=1: memfd_probe.c)
@@ -2676,7 +2706,7 @@ void vk_exec_init(void) {
     extern bool vk_heap_file_asked(void);
     if (gcopy_mode && !g_vk.map_placed && !vk_heap_file_asked()) plat_write_tracking_enable(VC_TRACK_LO, HEAP_BASE + HEAP_MAX);
 #endif
-    if (prof) {
+    if (prof || lite) {
         prof_up_ns = 0;
         VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = SUBS * 2};
         if (vkCreateQueryPool(g_vk.dev, &qi, NULL, &prof_qp) != VK_SUCCESS) prof_qp = VK_NULL_HANDLE;
