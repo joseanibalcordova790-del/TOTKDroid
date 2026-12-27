@@ -6887,6 +6887,59 @@ static bool gmem_bda_wanted(uint64_t size);
 static bool gaddr_write(uint64_t a);
 #endif
 
+// (diagnostic: why the host-pointer import of the game's heap fails - "[gimport]" lines)
+static void gmem_try_ptr(const char *what, void *p, uint64_t size) {
+    PFN_vkGetMemoryHostPointerPropertiesEXT props =
+        (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(g_vk.dev, "vkGetMemoryHostPointerPropertiesEXT");
+    VkMemoryHostPointerPropertiesEXT mp = {.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+    int r1 = props ? (int)props(g_vk.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, p, &mp) : -1000;
+    if (r1 != 0 || !mp.memoryTypeBits) {
+        LOG("[gimport] %s %llu KB: properties %d, types 0x%x\n", what, (unsigned long long)(size >> 10), r1, mp.memoryTypeBits);
+        return;
+    }
+    VkImportMemoryHostPointerInfoEXT imp = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+                                            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                                            .pHostPointer = p};
+    VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &imp, .allocationSize = size,
+                               .memoryTypeIndex = (uint32_t)__builtin_ctz(mp.memoryTypeBits)};
+    VkDeviceMemory m = VK_NULL_HANDLE;
+    int r2 = (int)vkAllocateMemory(g_vk.dev, &ai, NULL, &m);
+    LOG("[gimport] %s %llu KB: types 0x%x, import %d\n", what, (unsigned long long)(size >> 10), mp.memoryTypeBits, r2);
+    if (r2 == 0) vkFreeMemory(g_vk.dev, m, NULL);
+}
+
+static void gmem_why(uint64_t size) {
+    static bool done;
+    if (done) return;
+    done = true;
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (f) {
+        char line[512];
+        int n = 0, files = 0;
+        while (fgets(line, sizeof line, f)) {
+            unsigned long long a, b, inode = 0;
+            if (sscanf(line, "%llx-%llx %*s %*s %*s %llu", &a, &b, &inode) < 2) continue;
+            if (b <= (unsigned long long)HEAP_BASE || a >= (unsigned long long)HEAP_BASE + size) continue;
+            if (inode) files++;
+            if (n++ < 12) {
+                line[strcspn(line, "\n")] = 0;
+                LOG("[gimport] map %s\n", line);
+            }
+        }
+        fclose(f);
+        LOG("[gimport] heap %llu MB: %d mappings, %d of a file\n", (unsigned long long)(size >> 20), n, files);
+    }
+    const uint64_t sizes[3] = {64 << 10, 16 << 20, 256 << 20};
+    for (int i = 0; i < 3; i++) {
+        void *p = mmap(NULL, sizes[i], PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) continue;
+        gmem_try_ptr("new memory", p, sizes[i]);
+        munmap(p, sizes[i]);
+    }
+    gmem_try_ptr("heap start", (void *)(uintptr_t)HEAP_BASE, sizes[0]);
+    gmem_try_ptr("heap start", (void *)(uintptr_t)HEAP_BASE, sizes[1]);
+}
+
 static bool gmem_import(uint64_t size) {
     PFN_vkGetMemoryHostPointerPropertiesEXT props =
         (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(g_vk.dev, "vkGetMemoryHostPointerPropertiesEXT");
@@ -6894,9 +6947,12 @@ static bool gmem_import(uint64_t size) {
     plat_write_prepare(HEAP_BASE, size);
 #endif
     VkMemoryHostPointerPropertiesEXT mp = {.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
-    if (!props || props(g_vk.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, (void *)(uintptr_t)HEAP_BASE, &mp) != VK_SUCCESS ||
-        !mp.memoryTypeBits)
+    int pr = props ? (int)props(g_vk.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, (void *)(uintptr_t)HEAP_BASE, &mp) : -1000;
+    if (pr != 0 || !mp.memoryTypeBits) {
+        LOG("[gimport] heap %llu MB: properties %d, types 0x%x\n", (unsigned long long)(size >> 20), pr, mp.memoryTypeBits);
+        gmem_why(size);
         return false;
+    }
     VkBufferUsageFlags base_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                     VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
                                     VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
@@ -6916,11 +6972,15 @@ static bool gmem_import(uint64_t size) {
         VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &eb, .size = size,
                                  .usage = base_usage | (try_ubo ? VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT : 0) |
                                           (try_bda ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0)};
-        if (vkCreateBuffer(g_vk.dev, &bi, NULL, &buf) != VK_SUCCESS) { buf = VK_NULL_HANDLE; continue; }
+        int cr = (int)vkCreateBuffer(g_vk.dev, &bi, NULL, &buf);
+        if (cr != 0) { LOG("[gimport] attempt %d: create buffer %d\n", attempt, cr); buf = VK_NULL_HANDLE; continue; }
         VkMemoryRequirements mr;
         vkGetBufferMemoryRequirements(g_vk.dev, buf, &mr);
         uint32_t bits = mp.memoryTypeBits & mr.memoryTypeBits;
-        if (!bits) { vkDestroyBuffer(g_vk.dev, buf, NULL); buf = VK_NULL_HANDLE; continue; }
+        if (!bits) {
+            LOG("[gimport] attempt %d: no memory type (host 0x%x, buffer 0x%x)\n", attempt, mp.memoryTypeBits, mr.memoryTypeBits);
+            vkDestroyBuffer(g_vk.dev, buf, NULL); buf = VK_NULL_HANDLE; continue;
+        }
         VkPhysicalDeviceMemoryProperties pmp;
         vkGetPhysicalDeviceMemoryProperties(g_vk.phys, &pmp);
         int type = -1;
@@ -6940,7 +7000,11 @@ static bool gmem_import(uint64_t size) {
                                                 .pHostPointer = (void *)(uintptr_t)HEAP_BASE};
         VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &imp, .allocationSize = size,
                                    .memoryTypeIndex = (uint32_t)type};
-        if (vkAllocateMemory(g_vk.dev, &ai, NULL, &mem) != VK_SUCCESS || vkBindBufferMemory(g_vk.dev, buf, mem, 0) != VK_SUCCESS) {
+        int ar = (int)vkAllocateMemory(g_vk.dev, &ai, NULL, &mem);
+        int br = ar == 0 ? (int)vkBindBufferMemory(g_vk.dev, buf, mem, 0) : 0;
+        if (ar != 0 || br != 0) {
+            LOG("[gimport] attempt %d, %llu MB, type %d: allocate %d, bind %d, buffer needs %llu of %llu bytes\n", attempt,
+                (unsigned long long)(size >> 20), type, ar, br, (unsigned long long)mr.size, (unsigned long long)size);
             vkDestroyBuffer(g_vk.dev, buf, NULL);
             if (mem) vkFreeMemory(g_vk.dev, mem, NULL);
             buf = VK_NULL_HANDLE; mem = VK_NULL_HANDLE;
@@ -6951,7 +7015,10 @@ static bool gmem_import(uint64_t size) {
         chosen_type = (uint32_t)type;
         chosen_coh = (pmp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
     }
-    if (!buf) return false;
+    if (!buf) {
+        gmem_why(size);
+        return false;
+    }
     if (gmem_buf) {  // the heap grew: the old import may still be in use by submitted work
         vk_rp_drain();  // (and by packets the replay thread hasn't recorded yet: replay.h)
         vk_wait_seq(submit_seq);
