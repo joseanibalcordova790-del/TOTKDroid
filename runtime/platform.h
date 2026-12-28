@@ -73,7 +73,9 @@ void plat_print_backtrace(void);
 void plat_fatal_notice(void);  // a fatal error is about to end the process: tell the user (Windows release: message box)
 void plat_crash_handler_install(void);  // per thread where the OS needs it (alternate signal stack)
 // Called by the crash handler (runtime/dispatch.c): true = fault handled (watchpoint), resume.
-bool rt_fault_watch(uint64_t fault_addr, uint64_t host_pc);
+bool rt_fault_watch(uint64_t fault_addr, uint64_t host_pc, uint64_t host_lr, uint64_t caller_lr);
+bool rt_watch_active(void);  // (a LARECOMP_WATCH_READ_ADDR range is set)
+const char *rt_watch_site(const char *tag);  // this thread's mark for that watch's log; returns the one before
 void rt_fault_report(const char *what, uint64_t fault_addr, uint64_t host_pc, uint64_t host_lr) __attribute__((noreturn));
 
 #ifdef __ANDROID__

@@ -2022,7 +2022,9 @@ static VkSpan guest_copy(uint64_t addr, uint64_t size, int kind) {
     prof_gcopy_where[addr >= HEAP_BASE && addr < HEAP_BASE + HEAP_MAX ? 0 : addr >= ALIAS_BASE && addr < ALIAS_BASE + ALIAS_SIZE ? 1 : 2] += size;
     if (addr >= ALIAS_BASE && addr < ALIAS_BASE + ALIAS_SIZE) prof_gcopy_alias[(addr - ALIAS_BASE) >> 28] += size;
     if (gcopy[slot].seq != seq && gcopy_nactive < GCOPY_TAB) gcopy_active[gcopy_nactive++] = (uint16_t)slot;
+    const char *ws = rt_watch_site("guest_copy");
     VkSpan s = vk_transient_copy((const void *)(uintptr_t)addr, size, 256);
+    rt_watch_site(ws);
     static int log_copy = -1, logged_copy;
     if (log_copy < 0) log_copy = getenv("LARECOMP_LOG_GUEST_COPY") != NULL;
     static long log_copy_from = -1;
@@ -8367,6 +8369,7 @@ static int gcm_plan(uint64_t lagged) {
 }
 
 static void gcopy_retire(uint64_t done) {
+    const char *ws = rt_watch_site("write-back");
     uint64_t lagged;
     {   // LARECOMP_GC_LAG=<n> (test): stores land n submissions late, as on a slow GPU
         static int lag = -1;
@@ -8438,6 +8441,7 @@ static void gcopy_retire(uint64_t done) {
         atomic_fetch_add_explicit(&lite_retire_all, ns, memory_order_relaxed);
     }
     pthread_mutex_unlock(&gc_lock);
+    rt_watch_site(ws);
 }
 
 
@@ -9915,7 +9919,9 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
             w[n].pImageInfo = &ii[n];
         } else if (is_ubo(b->type) && b->binding < 17) {
             uint64_t tc_ = prof > 0 ? plat_now_ns() : 0;
+            const char *ws_ = rt_watch_site("cbuf_info");  // (its own reads: the widescreen patches, up_fix)
             bi[n] = cbuf_info(stage, si, (int)b->binding, gx, gy, gz);
+            rt_watch_site(ws_);
             if (prof > 0) prof_cbuf += plat_now_ns() - tc_;
             w[n].pBufferInfo = &bi[n];
         } else if (b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
@@ -13432,7 +13438,11 @@ static void exec_list(uint64_t handle, int depth) {
             if (lec_on && lec_copy(r->x[0], r->x[1], r->x[2])) break;
 #endif
             if (AB("noflush") != 1 && !getenv("LARECOMP_BUFCOPY_NOFLUSH")) renderer_flush();
-            memmove((void *)(uintptr_t)r->x[1], (void *)(uintptr_t)r->x[0], r->x[2]);
+            {
+                const char *ws = rt_watch_site("copia");
+                memmove((void *)(uintptr_t)r->x[1], (void *)(uintptr_t)r->x[0], r->x[2]);
+                rt_watch_site(ws);
+            }
             break;
         default: break;
         }

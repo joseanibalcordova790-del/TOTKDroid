@@ -709,7 +709,14 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
         for (int i = 0; i < 64 && h->magic && h->size; i++, h = (struct _aarch64_ctx *)((char *)h + h->size))
             if (h->magic == ESR_MAGIC) { g_fault_wnr = (int)((((struct esr_context *)h)->esr >> 6) & 1); break; }
     }
-    if (rt_fault_watch(fa, pc)) return;  // (debugging watches first: a watched page may be write-tracked too)
+    {   // (debugging watches first: a watched page may be write-tracked too)
+        const uint64_t va = 0x7FFFFFFFFFull;  // (39-bit addresses: a signed return address without its signature)
+        uint64_t fp = uc->uc_mcontext.regs[29], sp = uc->uc_mcontext.sp, lr2 = 0;
+        // (the caller's caller, from the frame record - a leaf such as memcpy leaves x29 at its caller's; only while a
+        // range is watched, and only a frame pointer close to the stack pointer is followed)
+        if (rt_watch_active() && !(fp & 7) && fp >= sp && fp - sp < 0x10000) lr2 = ((const uint64_t *)(uintptr_t)fp)[1];
+        if (rt_fault_watch(fa, pc, lr & va, lr2 & va)) return;
+    }
     {   // (the null page read: zero, above)
         extern int g_fault_wnr;
         if (sig == SIGSEGV && pc < 0x10000 && null_call_native(uc, pc)) return;

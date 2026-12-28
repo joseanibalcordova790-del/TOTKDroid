@@ -5,6 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#endif
 #ifndef _WIN32
 #include <dlfcn.h>
 #endif
@@ -416,6 +420,16 @@ void watch_arm(void) {
 static uint64_t rw_lo[RW_MAX], rw_hi[RW_MAX], rw_exact_lo[RW_MAX], rw_exact_hi[RW_MAX];
 static int rw_n;
 static volatile int rw_armed;
+static uint64_t rw_pg = PLAT_PAGE;  // (the device's real page: what one fault reopens)
+// LARECOMP_WATCH_READ_ADDR's marks: the renderer says why it is on guest memory, so the log tells its reads from the game's
+static __thread const char *rw_site;
+const char *rt_watch_site(const char *tag) {
+    if (!rw_n) return NULL;
+    const char *prev = rw_site;
+    rw_site = tag;
+    return prev;
+}
+bool rt_watch_active(void) { return rw_n > 0; }
 static void *range_watch_thread(void *a) {
 #ifdef __ANDROID__
     plat_thread_unpin();
@@ -435,47 +449,94 @@ static void *range_watch_thread(void *a) {
 }
 void rt_range_watch(uint64_t lo, uint64_t hi) {
     uint64_t elo = lo, ehi = hi;
-    lo &= ~(uint64_t)(PLAT_PAGE - 1), hi = (hi + PLAT_PAGE - 1) & ~(uint64_t)(PLAT_PAGE - 1);
+#ifndef _WIN32
+    rw_pg = (uint64_t)sysconf(_SC_PAGESIZE);
+#endif
+    lo &= ~(rw_pg - 1), hi = (hi + rw_pg - 1) & ~(rw_pg - 1);
     for (int i = 0; i < rw_n; i++)
-        if (rw_lo[i] == lo) return;
+        if (rw_lo[i] == lo) {
+            if (rw_exact_lo[i] != elo || rw_exact_hi[i] != ehi)
+                LOG("[rwatch] range %llx..%llx ignored: same page as range %d (give one range covering both)\n",
+                    (unsigned long long)elo, (unsigned long long)ehi, i);
+            return;
+        }
     if (rw_n == RW_MAX || rw_armed) return;  // (a range added after arming: its pages may be the loader's right now)
     rw_lo[rw_n] = lo, rw_hi[rw_n] = hi, rw_exact_lo[rw_n] = elo, rw_exact_hi[rw_n] = ehi;
-    LOG("[rwatch] range %d: %llx..%llx\n", rw_n, (unsigned long long)lo, (unsigned long long)hi);
+    LOG("[rwatch] range %d: %llx..%llx (pages %llx..%llx)\n", rw_n, (unsigned long long)elo, (unsigned long long)ehi,
+        (unsigned long long)lo, (unsigned long long)hi);
     if (rw_n++ == 0) {
         pthread_t t;
         pthread_create(&t, NULL, range_watch_thread, NULL);
     }
 }
 int g_fault_wnr = -1;  // (set by the platform's handler when it knows: 1 a write, 0 a read)
-static bool range_watch_fault(uint64_t fa, uint64_t pc) {
+// One entry per accessor: who (pc, lr, lr2, thread, mark), how (read / write) and, inside the range, the exact address.
+// Its line is logged at its 1st, 2nd, 4th, 8th... access. Outside the range but on its pages ("fuera"): a bulk copy that
+// starts before the range faults there, reopens the page and reads the range unseen - so those are logged too, apart.
+#define RW_IN 384
+#define RW_OUT 256
+typedef struct { uint64_t fa, pc, lr, lr2, hits; const char *site; int tid, r, w; } RwSeen;
+static RwSeen rw_in[RW_IN], rw_out[RW_OUT];
+static int rw_nin, rw_nout;
+static uint64_t rw_over;
+static char rw_busy;
+
+static void rw_where(uint64_t pc, char *b, size_t n) {
+    if (!pc) { snprintf(b, n, "-"); return; }
+    if (pc >= GUEST_LO && pc < GUEST_HI) { snprintf(b, n, "juego:%llx", (unsigned long long)pc); return; }
+    const char *s = host_sym(pc, NULL), *lib = "?";
+    uint64_t off = pc;
+#ifndef _WIN32
+    Dl_info di;
+    if (dladdr((void *)(uintptr_t)pc, &di) && di.dli_fname) {
+        const char *sl = strrchr(di.dli_fname, '/');
+        lib = sl ? sl + 1 : di.dli_fname;
+        off = pc - (uint64_t)(uintptr_t)di.dli_fbase;
+    }
+#endif
+    snprintf(b, n, "%s+0x%llx(%.40s)", lib, (unsigned long long)off, s ? s : "?");
+}
+
+static bool range_watch_fault(uint64_t fa, uint64_t pc, uint64_t lr, uint64_t lr2) {
     int r = -1;
     for (int i = 0; i < rw_n; i++)
         if (fa >= rw_lo[i] && fa < rw_hi[i]) { r = i; break; }
     if (r < 0) return false;
-    if (fa < rw_exact_lo[r] || fa >= rw_exact_hi[r]) {  // (a neighbour on the same page: just reopen it)
-        plat_protect(fa & ~(uint64_t)(PLAT_PAGE - 1), PLAT_PAGE, PLAT_PROT_RW);
-        return true;
-    }
-    static char seen[128][48];
-    static int nseen, nhits;
-    const char *nm = host_sym(pc, NULL);
-    if (!nm) nm = "?";
-    nhits++;
-    bool found = false;
-    char key[48];
-    snprintf(key, sizeof key, "%.40s/%d/%c", nm, r, g_fault_wnr == 1 ? 'w' : g_fault_wnr == 0 ? 'r' : '?');
-    for (int i = 0; i < nseen; i++) found |= !strcmp(seen[i], key);
-    if (!found && nseen < 128) {
-        snprintf(seen[nseen++], 48, "%s", key);
-        KThread *kt = kernel_current_thread();
-        uint64_t lib = 0;
-#ifndef _WIN32
-        Dl_info di;
-        if (dladdr((void *)(uintptr_t)pc, &di)) lib = pc - (uint64_t)(uintptr_t)di.dli_fbase;
+    bool in = fa >= rw_exact_lo[r] && fa < rw_exact_hi[r];
+    int w = g_fault_wnr == 1 ? 1 : g_fault_wnr == 0 ? 0 : 2, tid = 0;
+    char name[17] = "?";
+#ifdef __linux__
+    tid = (int)syscall(SYS_gettid);
+    prctl(PR_GET_NAME, name, 0, 0, 0);
 #endif
-        LOG("[rwatch] range %d +%#llx %s by %s (host pc %llx, library +%llx) thread t%llu hit %d\n", r, (unsigned long long)(fa - rw_exact_lo[r]),
-            g_fault_wnr == 1 ? "write" : g_fault_wnr == 0 ? "read" : "access", nm, (unsigned long long)pc, (unsigned long long)lib, (unsigned long long)(kt ? kt->id : 0), nhits);
-        if (getenv("LARECOMP_WATCH_REGS")) {  // (the guest registers at that access: x0-x30)
+    const char *site = rw_site;
+    RwSeen *tab = in ? rw_in : rw_out, *e = NULL;
+    int *n = in ? &rw_nin : &rw_nout, cap = in ? RW_IN : RW_OUT;
+    uint64_t hits = 0, over = 0;
+    while (__atomic_test_and_set(&rw_busy, __ATOMIC_ACQUIRE)) sched_yield();
+    for (int i = 0; i < *n && !e; i++) {
+        RwSeen *c = &tab[i];
+        if (c->pc == pc && c->lr == lr && c->lr2 == lr2 && c->tid == tid && c->w == w && c->r == r && c->site == site &&
+            (!in || c->fa == fa)) e = c;
+    }
+    if (!e && *n < cap) {
+        e = &tab[(*n)++];
+        *e = (RwSeen){.fa = fa, .pc = pc, .lr = lr, .lr2 = lr2, .site = site, .tid = tid, .r = r, .w = w};
+    }
+    if (e) hits = ++e->hits;
+    else over = ++rw_over;
+    __atomic_clear(&rw_busy, __ATOMIC_RELEASE);
+    if (hits && !(hits & (hits - 1))) {
+        char a[96], b[96], c[96];
+        rw_where(pc, a, sizeof a);
+        rw_where(lr ? lr - 4 : 0, b, sizeof b);  // (the call, not the return address)
+        rw_where(lr2 ? lr2 - 4 : 0, c, sizeof c);
+        KThread *kt = kernel_current_thread();
+        LOG("[rwatch] r%d %s 0x%llx (%+lld) %s marca=%s hilo %s/%d t%llu pc %s lr %s lr2 %s veces %llu\n", r,
+            in ? "DENTRO" : "fuera", (unsigned long long)fa, (long long)(fa - rw_exact_lo[r]),
+            w == 1 ? "write" : w == 0 ? "read" : "access", site ? site : "-", name, tid,
+            (unsigned long long)(kt ? kt->id : 0), a, b, c, (unsigned long long)hits);
+        if (hits == 1 && in && getenv("LARECOMP_WATCH_REGS")) {  // (the guest registers at that access: x0-x30)
             Cpu *gc = kernel_current_cpu();
             for (int i = 0; gc && i < 31; i += 4)
                 LOG("[rwatch]   x%-2d %016llx x%-2d %016llx x%-2d %016llx x%-2d %016llx\n", i, (unsigned long long)gc->x[i], i + 1,
@@ -483,12 +544,17 @@ static bool range_watch_fault(uint64_t fa, uint64_t pc) {
                     (unsigned long long)(i + 3 < 31 ? gc->x[i + 3] : 0));
         }
     }
-    plat_protect(fa & ~(uint64_t)(PLAT_PAGE - 1), PLAT_PAGE, PLAT_PROT_RW);
+    if (over && !(over & (over - 1))) LOG("[rwatch] table full: %llu accesses not listed\n", (unsigned long long)over);
+    uint64_t page = fa & ~(rw_pg - 1);
+#ifdef __ANDROID__
+    plat_write_prepare(page, rw_pg);  // (write tracking counts it as written: opening it here hides no write from it)
+#endif
+    plat_protect(page, rw_pg, PLAT_PROT_RW);
     return true;
 }
 
-bool rt_fault_watch(uint64_t fa, uint64_t pc) {
-    if (range_watch_fault(fa, pc)) return true;
+bool rt_fault_watch(uint64_t fa, uint64_t pc, uint64_t lr, uint64_t lr2) {
+    if (range_watch_fault(fa, pc, lr, lr2)) return true;
     if (!watch_page || fa < watch_page || fa >= watch_page + PLAT_PAGE) return false;
     if (fa >= g_watch_lo && fa < g_watch_hi) {
         static char seen[64][48];
