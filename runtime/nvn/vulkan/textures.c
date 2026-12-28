@@ -1568,6 +1568,11 @@ static void upload_texture_ex(NvnTexture *t, TexBackend *b, bool has_prehash, ui
     if (lin_dyn) { if (!b->dynamic) b->lin_forced = true; b->dynamic = true; }
     else if (lin_ab == 0 && b->lin_forced) b->dynamic = b->lin_forced = false;
     if (full_hash_budget_frame != frame) { full_hash_budget_frame = frame; full_hash_budget = 4 << 20; }
+#ifdef __ANDROID__
+    {   extern void vk_lec_texture_read(uint64_t addr, uint64_t size);  // (LARECOMP_LOG_LECTOR)
+        vk_lec_texture_read(t->addr, total);
+    }
+#endif
     const uint8_t *mem = (const uint8_t *)(uintptr_t)t->addr;
     static int always_full = -1;
     if (always_full < 0) always_full = getenv("LARECOMP_TEX_FULLHASH") ? 1 : 0;

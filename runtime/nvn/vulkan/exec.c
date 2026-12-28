@@ -15,6 +15,7 @@
 #include <time.h>
 #include <sys/stat.h>
 #ifdef __ANDROID__
+#include <sys/prctl.h>
 #include <sys/resource.h>  // (lite: fault counts)
 #endif
 #include <unistd.h>
@@ -92,6 +93,24 @@ static uint32_t lite_subs, lite_measured;  // finished submissions, and those wh
 enum { LL_GC, LL_CQ };
 static __thread uint64_t lt_lock[2], lt_gcm, lt_submit, lt_retire;
 static _Atomic uint64_t lite_retire_all;
+#ifdef __ANDROID__
+// LARECOMP_LOG_LECTOR=1 (measurement only): the CPU-path buffer copies go without their flush (THE DESTINATION GETS
+// STALE DATA, as with NOFLUSH) and each one is followed until its submission P is retired ("aterrizada": where a
+// deferred copy would do its memcpy). Who has its source and destination pending, and who uses the destination before.
+enum { LEC_CONST, LEC_UBO, LEC_VTX, LEC_TEX, LEC_COPY, LEC_UPD, LEC_RLOAD, LEC_RSTORE, LEC_KINDS };
+static bool lec_on;
+enum { LEC_V_NONE, LEC_V_WAIT, LEC_V_POLL, LEC_V_SLOT, LEC_V_PACE, LEC_V_TRANS, LEC_VIAS };  // who retires
+static __thread int lec_via;
+static void lec_use(uint64_t addr, uint64_t size, int kind);
+static void lec_snap(int who);
+static void lec_diff(int who);
+static void lec_landed(uint64_t done, int via);
+static void lec_gmap(unsigned stage_mask, bool store);
+static bool lec_copy(uint64_t src, uint64_t dst, uint64_t size);
+#define LEC_USE(a, s, k) do { if (lec_on) lec_use((a), (s), (k)); } while (0)
+#else
+#define LEC_USE(a, s, k) ((void)0)
+#endif
 static void lite_lock(pthread_mutex_t *m, int which) {
     if (!lite) { pthread_mutex_lock(m); return; }
     if (!pthread_mutex_trylock(m)) return;
@@ -526,6 +545,9 @@ void vk_wait_seq(uint64_t seq) {
     if (vk_timing_trace_on()) vk_timing_trace_wait(VK_TIMING_TIMELINE, SDL_GetTicksNS() - t0);
 #endif
     if (r == VK_TIMEOUT) LOG("[vk] GPU did not finish submission %llu within 10 s (device lost?)\n", (unsigned long long)seq);
+#ifdef __ANDROID__
+    lec_via = LEC_V_WAIT;
+#endif
     if (r == VK_SUCCESS) done_note(seq), cq_resolve_done(seq);  // (the game reads its timing counters after waiting)
 #ifdef __ANDROID__
     else {  // (a timeout too: what follows would take the submission for done)
@@ -727,9 +749,13 @@ void vk_pace_frame(void) {
         uint64_t v = 0;
         if ((v = vk_completed_seq())) {
 #ifdef __ANDROID__
+            lec_via = LEC_V_PACE;
             gcopy_retire(v);
 #endif
             wb_apply(v);
+#ifdef __ANDROID__
+            if (lec_on) lec_landed(v, LEC_V_PACE);
+#endif
             gmem_invalidate_done(v);
         }
     }
@@ -1108,6 +1134,9 @@ void renderer_events_poll(void) {
     lite_lock(&cq_lock, LL_CQ);
     bool any = ev_head != ev_tail;
     pthread_mutex_unlock(&cq_lock);
+#ifdef __ANDROID__
+    lec_via = LEC_V_POLL;
+#endif
     if (any) cq_resolve_done(vk_completed_seq());
 }
 
@@ -1120,6 +1149,9 @@ static void cq_resolve_done(uint64_t done) {  // every slot whose submission is 
 #endif
     uint64_t m1 = fm_on ? fm_cpu() : 0;
     wb_apply(done);
+#ifdef __ANDROID__
+    if (lec_on) lec_landed(done, lec_via);
+#endif
     uint64_t m2 = fm_on ? fm_cpu() : 0;
     gmem_invalidate_done(done);
     uint64_t m3 = fm_on ? fm_cpu() : 0;
@@ -1165,6 +1197,9 @@ static Sub *sub(void) {
     if (s->seq != submit_seq + 1) {  // slot reused: its previous submission must be done
         wait_why = "ring slot";
         vk_wait_seq(s->seq);
+#ifdef __ANDROID__
+        lec_via = LEC_V_SLOT;
+#endif
         cq_resolve_done(s->seq);
         if (lite && s->seq) lite_subs++;  // (the slot had a submission; lite_gpu_slot counts the measured ones)
         if (s->ts) {  // (profiling) GPU time of that submission
@@ -1810,6 +1845,7 @@ VkSpan vk_transient(uint64_t size, uint64_t align) {
     }
     uint64_t done = vk_completed_seq();
 #ifdef __ANDROID__
+    lec_via = LEC_V_TRANS;  // (the arena alone: no copy lands here)
     gcopy_retire(done);  // (copies back out of chunks about to be reused)
 #endif
     // Chunks idle for 10 s go back to the driver: a burst of copies (hundreds of MB a frame after a load on a Mali,
@@ -1956,6 +1992,7 @@ uint64_t prof_gcopy_bytes, prof_gcopy_reused;  // (LARECOMP_VK_PROF: bytes copie
 enum { GC_CONST, GC_UBO, GC_VTX };
 static uint64_t prof_gcopy_kind[3], prof_gcopy_where[3], prof_gcopy_alias[16];  // (alias: by 256 MB from its base)
 static VkSpan guest_copy(uint64_t addr, uint64_t size, int kind) {
+    LEC_USE(addr, size, kind == GC_CONST ? LEC_CONST : kind == GC_UBO ? LEC_UBO : LEC_VTX);
     // Keyed by the address alone: one with the same start and at least this size, made for this submission, serves.
     // A draw's vertex copy is its highest index times the stride, so draws reading the same buffer asked for
     // different sizes and each made its own copy - TOTK's vertex data in its physical memory region, outside the
@@ -2850,6 +2887,8 @@ void vk_exec_init(void) {
     const char *le = getenv("LARECOMP_VK_LITE");
     lite = !prof && le && atoi(le) != 0;
 #ifdef __ANDROID__
+    lec_on = getenv("LARECOMP_LOG_LECTOR") && atoi(getenv("LARECOMP_LOG_LECTOR")) != 0;
+    if (lec_on) LOG("[lector] activo: copias sin flush (datos viejos); no es para jugar ni medir fps\n");
     extern void vk_memfd_probe(void);
     vk_memfd_probe();  // (LARECOMP_MEMFD_PROBE=1: memfd_probe.c)
     gcopy_mode = !g_vk.host_import && !getenv("LARECOMP_VK_NO_GCOPY");
@@ -3220,6 +3259,9 @@ void vk_wb_forget(uint64_t lo, uint64_t hi) {
 static void wb_apply(uint64_t done) {
     if (!wb_ptr) return;
     pthread_mutex_lock(&wb_lock);
+#ifdef __ANDROID__
+    if (lec_on) lec_snap(1);
+#endif
     // In the order they were queued, not the slots': once the 128 small slots wrapped, a target written back twice
     // (a frame's and the next one's, both landed) took the older texels last - the water turned white and Link's feet
     // sank, with the sync lag off too (2026-10-27, 0.2.1 / issue #43: the 32-slot ring was full every frame, and its
@@ -3278,6 +3320,9 @@ static void wb_apply(uint64_t done) {
         }
         e->busy = false;
     }
+#ifdef __ANDROID__
+    if (lec_on) lec_diff(1);
+#endif
     pthread_mutex_unlock(&wb_lock);
 }
 
@@ -8331,6 +8376,7 @@ static void gcopy_retire(uint64_t done) {
     lite_lock(&gc_lock, LL_GC);
     uint64_t w0 = fm_on ? plat_now_ns() : 0;
     uint64_t r0 = lite ? SDL_GetTicksNS() : 0;
+    if (lec_on) lec_snap(0);
     int mt = gcm_plan(lagged);
     uint32_t pg = 0;  // (primera pagina de esta entrada en gcm_clean)
     int k = 0;
@@ -8384,6 +8430,7 @@ static void gcopy_retire(uint64_t done) {
         } else gc_back[k++] = gc_back[i];
     }
     gc_nback = k;
+    if (lec_on) lec_diff(0);
     if (fm_on) fm_gcw += plat_now_ns() - w0;
     if (lite) {
         uint64_t ns = SDL_GetTicksNS() - r0;
@@ -9154,7 +9201,7 @@ static bool gc_memo_key(unsigned stage_mask, bool fill) {  // (fill: store this 
     return true;
 }
 static void gcopy_prepare_(unsigned stage_mask, bool store);
-static void gcopy_prepare(unsigned stage_mask, bool store) {
+static void gcopy_prepare_memo(unsigned stage_mask, bool store) {
     static int on = -1;
     if (on < 0) on = !getenv("LARECOMP_GCOPY_MEMO") || atoi(getenv("LARECOMP_GCOPY_MEMO")) != 0;
     if (on && !store && gc_memo_key(stage_mask, false)) {
@@ -9171,6 +9218,11 @@ static void gcopy_prepare(unsigned stage_mask, bool store) {
         gc_memo.span = gc_span, gc_memo.size = gc_size;
         gc_memo.ok = true;
     }
+}
+
+static void gcopy_prepare(unsigned stage_mask, bool store) {
+    gcopy_prepare_memo(stage_mask, store);
+    if (lec_on) lec_gmap(stage_mask, store);
 }
 
 static void gcopy_prepare_(unsigned stage_mask, bool store) {
@@ -9422,6 +9474,7 @@ static void vc_mark_sbufs(int stage) {
 }
 
 static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
+    LEC_USE(addr, size, LEC_VTX);
     if (vc_on < 0) {
         const char *e = getenv("LARECOMP_VK_VCACHE");
         vc_on = !e || atoi(e) != 0;
@@ -9586,6 +9639,7 @@ static bool vc_any_gpu(uint64_t addr, uint64_t size) {
 }
 
 static bool guest_direct(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
+    LEC_USE(addr, size, LEC_VTX);
     static int copy = -1;
     if (copy < 0) copy = getenv("LARECOMP_VK_COPY_VERTICES") != NULL;
 #ifdef __ANDROID__
@@ -11289,6 +11343,7 @@ static void draw_(CmdRec *r, bool indexed) {
         base_inst = (uint32_t)r->x[5];
         inst = (uint32_t)r->x[6] ? (uint32_t)r->x[6] : 1;
         const void *src = (const void *)(uintptr_t)iaddr;
+        LEC_USE(iaddr, (uint64_t)count * (itype == 1 ? 2 : itype == 0 ? 1 : 4), LEC_VTX);
         uint32_t restart = st.prim_restart ? st.restart_index : 0xFFFFFFFFu;
         static int rewrite_on = -1;  // (LARECOMP_NO_RESTART_REWRITE=1: the indices as they are, as before)
         if (rewrite_on < 0) rewrite_on = !getenv("LARECOMP_NO_RESTART_REWRITE");
@@ -11372,6 +11427,7 @@ static void draw_(CmdRec *r, bool indexed) {
                                      : ((uint64_t)first + count) * vi_strides[s];
             if (v.addr && v.size && reach > v.size && reach <= (1u << 20)) {
                 sp = vk_transient(reach, 16);
+                LEC_USE(v.addr, v.size, LEC_VTX);
                 memcpy(sp.ptr, (const void *)(uintptr_t)v.addr, v.size);
                 memset((uint8_t *)sp.ptr + v.size, 0, reach - v.size);
                 VkDeviceSize zoff = sp.off;
@@ -11837,6 +11893,7 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
     uint64_t row, img;
     copy_region_dims(t, dst, &fi, rg, &level, &row, &img);
     if (!fi || !fi->bpb) return;
+    LEC_USE(src, img * (uint64_t)rg[5], LEC_TEX);
     TexBackend *b = vk_tex(t, false);  // prior CPU contents uploaded first
     renderer_mark_gpu_owned(t);
     if (b->aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) return;
@@ -11890,6 +11947,7 @@ static void copy_texture_to_buffer(const TexRefRec *src, uint64_t dst) {
     uint64_t row, img;
     copy_region_dims(t, src, &fi, rg, &level, &row, &img);
     if (!fi || !fi->bpb || fi->bpb == 3 || row % fi->bpb) return;
+    LEC_USE(dst, img * (uint64_t)rg[5], LEC_COPY);
     TexBackend *b = vk_tex(t, false);
     float tsx, tsy;
     renderer_texture_scale(t, &tsx, &tsy);
@@ -12596,6 +12654,364 @@ static bool render_enable_on(void) {
     return on;
 }
 
+#ifdef __ANDROID__
+// ---- LARECOMP_LOG_LECTOR (see the declarations above). Locks: gc_lock / wb_lock may be held when lec_lock is taken,
+// never the other way round. Every counter of a copy is added when it lands, so all of them share one population.
+#define LEC_N 32
+#define LEC_MAX 4096
+#define LEC_WATCHED 304  // the copy whose wait was measured: counted apart
+#define LEC_FR 64
+#define LEC_SH 4
+#define LEC_SHTAB 16
+#define LEC_PAIRS 8
+typedef struct { uint64_t hash; uint32_t len; uint8_t stage, bound; } LecSh;
+typedef struct {
+    bool live, ok, slot, stored, src_pass, dst_pass, overlap;
+    uint64_t n, frame, src, dst, p, src_gc, src_wb, dst_gc, dst_wb;
+    uint32_t size, used, late, wrote;  // used / late: kinds before landing, P unfinished / finished; wrote: who changed
+    uint64_t ahead, snap_n[2];
+    LecSh sh[LEC_SH];
+    int nsh;
+    uint8_t src0[LEC_MAX], after[LEC_MAX], snap_s[2][LEC_MAX], snap_d[2][LEC_MAX];
+} LecEnt;
+static LecEnt lec_ent[LEC_N];
+static pthread_mutex_t lec_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int lec_live;
+static _Atomic int lec_render_tid;
+static struct { uint64_t p, draws; int c; } lec_fr[LEC_FR];
+static int lec_nfr;
+typedef struct {
+    uint64_t made, landed, src_gc, src_wb, src_pass, src_none, slot, stored, dst_gc, dst_wb, dst_pass;
+    uint64_t ok, no_slot, no_tex, no_arena, no_dst, no_overlap;
+    uint64_t free_, solid, range, late, late_solid, kind[LEC_KINDS], ok_solid, ok_range, ahead[4];
+    uint64_t pend_all, pend_chg, idle_all, idle_chg, chg_gc, chg_wb, dst_chg, dst_gc_chg, dst_wb_chg, dst_other;
+    uint64_t q[4], last, draws_pct, draws_n, posn, via[LEC_VIAS][2];
+} LecStats;
+static struct {
+    LecStats s[2];  // 0: LEC_WATCHED bytes, 1: the others (up to LEC_MAX)
+    uint64_t copies, big, lost, sh_full, pair_full, fr_full, detail, blk_lines, blk_made[2], trans_only;
+    struct { uint64_t hash, copies; uint32_t minlen; uint8_t stage, bound; } sh[LEC_SHTAB];
+    struct { uint64_t src, dst, n; } pair[LEC_PAIRS];
+} lec;
+static const char *const lec_name[LEC_KINDS] = {"const", "ubo", "vertice", "textura", "copia", "cpu-render",
+                                                "rango-lee?", "rango-escribe?"};
+static const char *const lec_via_name[LEC_VIAS] = {"?", "vk_wait_seq", "events_poll", "ring-slot", "pace_frame",
+                                                   "transient"};
+#define LEC_RANGES ((1u << LEC_RLOAD) | (1u << LEC_RSTORE))
+
+static bool lec_ov(uint64_t a, uint64_t as, uint64_t b, uint64_t bs) { return as && bs && a < b + bs && b < a + as; }
+
+// One use of [addr, addr + size) on entry e (under lec_lock). True: before P finished (landing there would wait)
+static bool lec_hit(LecEnt *e, uint64_t addr, uint64_t size, int kind) {
+    if (!e->live || !lec_ov(addr, size, e->dst, e->size)) return false;
+    if (vk_completed_seq() >= e->p) { e->late |= 1u << kind; return false; }
+    e->used |= 1u << kind;
+    uint64_t a = vk_pending_seq() > e->p ? vk_pending_seq() - e->p : 0;
+    if (a > e->ahead) e->ahead = a;
+    return true;
+}
+
+static void lec_use(uint64_t addr, uint64_t size, int kind) {
+    if (!size || !atomic_load_explicit(&lec_live, memory_order_relaxed)) return;
+    pthread_mutex_lock(&lec_lock);
+    for (int i = 0; i < LEC_N; i++) lec_hit(&lec_ent[i], addr, size, kind);
+    pthread_mutex_unlock(&lec_lock);
+}
+
+void vk_lec_texture_read(uint64_t addr, uint64_t size) { LEC_USE(addr, size, LEC_TEX); }
+
+// Which shaders had this range: the stages whose own storage buffers cover the destination (bound), else every stage
+// of the table (bound 0: a learned range, reached through a pointer). Render thread (st), under lec_lock.
+static void lec_shaders(LecEnt *e, unsigned stage_mask, uint32_t len) {
+    if (!st.program) return;
+    unsigned bound = 0;
+    for (int s = 0; s < 6; s++) {
+        if (!(stage_mask & (1u << s))) continue;
+        for (int i = 0; i < 16; i++)
+            if (lec_ov(st.sbuf[s][i].addr, st.sbuf[s][i].size, e->dst, e->size)) bound |= 1u << s;
+    }
+    for (int s = 0; s < 6; s++) {
+        if (!((bound ? bound : stage_mask) & (1u << s)) || !st.program->stages[s].code_addr) continue;
+        uint64_t h = hmix(1469598103934665603ull, (const void *)(uintptr_t)(st.program->stages[s].code_addr + 0x30), 0x200);
+        int k = 0;
+        while (k < e->nsh && !(e->sh[k].hash == h && e->sh[k].stage == s)) k++;
+        if (k < e->nsh) { if (len < e->sh[k].len) e->sh[k].len = len; continue; }
+        if (e->nsh == LEC_SH) { lec.sh_full++; continue; }
+        e->sh[e->nsh++] = (LecSh){.hash = h, .len = len, .stage = (uint8_t)s, .bound = bound != 0};
+    }
+}
+
+static void lec_gmap(unsigned stage_mask, bool store) {  // the ranges this draw / dispatch reaches ("rango": bound, not surely read)
+    if (!atomic_load_explicit(&lec_live, memory_order_relaxed)) return;
+    uint32_t n = gmap_tab[GMAP_MAX * 4];
+    pthread_mutex_lock(&lec_lock);
+    for (uint32_t i = 0; i < n && i < GMAP_MAX; i++) {
+        uint64_t lo = HEAP_BASE + gmap_tab[i * 4 + 0];
+        uint32_t len = gmap_tab[i * 4 + 1];
+        for (int k = 0; k < LEC_N; k++)
+            if (lec_hit(&lec_ent[k], lo, len, store ? LEC_RSTORE : LEC_RLOAD)) lec_shaders(&lec_ent[k], stage_mask, len);
+    }
+    pthread_mutex_unlock(&lec_lock);
+}
+
+// Around each retirement (who 0: the arena's, under gc_lock; 1: textures', under wb_lock): what it changed
+static void lec_snap(int who) {
+    if (!atomic_load_explicit(&lec_live, memory_order_relaxed)) return;
+    pthread_mutex_lock(&lec_lock);
+    for (int i = 0; i < LEC_N; i++) {
+        LecEnt *e = &lec_ent[i];
+        if (!e->live) continue;
+        memcpy(e->snap_s[who], (const void *)(uintptr_t)e->src, e->size);
+        memcpy(e->snap_d[who], (const void *)(uintptr_t)e->dst, e->size);
+        e->snap_n[who] = e->n;
+    }
+    pthread_mutex_unlock(&lec_lock);
+}
+
+static void lec_diff(int who) {
+    if (!atomic_load_explicit(&lec_live, memory_order_relaxed)) return;
+    pthread_mutex_lock(&lec_lock);
+    for (int i = 0; i < LEC_N; i++) {
+        LecEnt *e = &lec_ent[i];
+        if (!e->live || e->snap_n[who] != e->n) continue;
+        bool s = memcmp(e->snap_s[who], (const void *)(uintptr_t)e->src, e->size) != 0;
+        bool d = memcmp(e->snap_d[who], (const void *)(uintptr_t)e->dst, e->size) != 0;
+        if (s) e->wrote |= 1u << who;
+        if (d) e->wrote |= 4u << who;
+        if ((s || d) && who == 0 && lec_via == LEC_V_TRANS) lec.trans_only++;
+    }
+    pthread_mutex_unlock(&lec_lock);
+}
+
+static const char *lec_kinds(uint32_t mask, char *b, size_t n) {
+    size_t o = 0;
+    b[0] = 0;
+    for (int k = 0; k < LEC_KINDS && o < n; k++)
+        if (mask & (1u << k)) o += (size_t)snprintf(b + o, n - o, "%s%s", o ? "," : "", lec_name[k]);
+    return b[0] ? b : "-";
+}
+static const char *lec_stage(int s) { return s == 0 ? "vs" : s == 1 ? "fs" : s == 5 ? "cs" : "otro"; }
+
+#define U(x) ((unsigned long long)(x))
+static void lec_close(LecEnt *e, int via) {  // under lec_lock: P retired
+    int c = e->size != LEC_WATCHED;
+    LecStats *s = &lec.s[c];
+    int tid = (int)pthread_gettid_np(pthread_self()), render = tid == atomic_load(&lec_render_tid);
+    s->landed++;
+    s->via[via][render ? 0 : 1]++;
+    s->src_gc += !!e->src_gc, s->src_wb += !!e->src_wb, s->src_pass += e->src_pass;
+    s->src_none += !e->src_gc && !e->src_wb && !e->src_pass;
+    s->slot += e->slot, s->stored += e->stored, s->dst_gc += !!e->dst_gc, s->dst_wb += !!e->dst_wb, s->dst_pass += e->dst_pass;
+    bool dstp = e->dst_gc || e->dst_wb || e->dst_pass;
+    s->ok += e->ok, s->no_slot += !e->slot, s->no_tex += e->src_wb || e->src_pass, s->no_arena += !e->src_gc;
+    s->no_dst += dstp, s->no_overlap += e->overlap;
+    bool sc = memcmp(e->src0, (const void *)(uintptr_t)e->src, e->size) != 0;
+    bool dc = memcmp(e->after, (const void *)(uintptr_t)e->dst, e->size) != 0 || (e->wrote & 12);
+    if (e->src_gc || e->src_wb || e->src_pass) s->pend_all++, s->pend_chg += sc;
+    else s->idle_all++, s->idle_chg += sc;
+    s->chg_gc += !!(e->wrote & 1), s->chg_wb += !!(e->wrote & 2);
+    if (dc) {
+        s->dst_chg++;
+        s->dst_gc_chg += !!(e->wrote & 4), s->dst_wb_chg += !!(e->wrote & 8);
+        s->dst_other += !(e->wrote & 12);
+    }
+    uint32_t solid = e->used & ~LEC_RANGES;
+    for (int k = 0; k < LEC_KINDS; k++) s->kind[k] += !!(e->used & (1u << k));
+    if (solid) s->solid++;
+    else if (e->used) s->range++;
+    else s->free_++;
+    s->late += !!e->late, s->late_solid += !!(e->late & ~LEC_RANGES);
+    if (e->ok && solid) s->ok_solid++;
+    else if (e->ok && e->used) s->ok_range++;
+    if (e->used) s->ahead[e->ahead < 3 ? e->ahead : 3]++;
+    if (!c && !solid && e->used)  // the watched copy with range uses only: by shader
+        for (int j = 0; j < e->nsh; j++) {
+            int k = 0;
+            while (k < LEC_SHTAB && lec.sh[k].copies && !(lec.sh[k].hash == e->sh[j].hash && lec.sh[k].stage == e->sh[j].stage &&
+                                                          lec.sh[k].bound == e->sh[j].bound)) k++;
+            if (k == LEC_SHTAB) { lec.sh_full++; continue; }
+            if (!lec.sh[k].copies) lec.sh[k].hash = e->sh[j].hash, lec.sh[k].stage = e->sh[j].stage,
+                                   lec.sh[k].bound = e->sh[j].bound, lec.sh[k].minlen = e->sh[j].len;
+            if (e->sh[j].len < lec.sh[k].minlen) lec.sh[k].minlen = e->sh[j].len;
+            lec.sh[k].copies++;
+        }
+    if (!c) {
+        int k = 0;
+        while (k < LEC_PAIRS && lec.pair[k].n && !(lec.pair[k].src == e->src && lec.pair[k].dst == e->dst)) k++;
+        if (k == LEC_PAIRS) lec.pair_full++;
+        else lec.pair[k].src = e->src, lec.pair[k].dst = e->dst, lec.pair[k].n++;
+    }
+    bool first = lec.detail < 200, block = !first && !c && lec.blk_lines < 3;
+    if (first || block) {
+        lec.detail += first, lec.blk_lines += block;
+        char u[160], l[160], name[17] = "";
+        prctl(PR_GET_NAME, name, 0, 0, 0);
+        LOG("[lector] copia %llu f%llu %llx->%llx %u B P %llu | origen arena %llu tex %llu pase %d hueco %d/%d | destino "
+            "arena %llu tex %llu pase %d | diferible %d | usos %s (+%llu) sin-espera %s\n",
+            U(e->n), U(e->frame), U(e->src), U(e->dst), e->size, U(e->p), U(e->src_gc), U(e->src_wb), e->src_pass, e->slot,
+            e->stored, U(e->dst_gc), U(e->dst_wb), e->dst_pass, e->ok, lec_kinds(e->used, u, sizeof u), U(e->ahead),
+            lec_kinds(e->late, l, sizeof l));
+        LOG("[lector] copia %llu aterriza por %s%s%s hilo %s/%d%s | origen %s%s%s | destino %s%s%s\n", U(e->n),
+            lec_via_name[via], via == LEC_V_WAIT ? ":" : "", via == LEC_V_WAIT && wait_why ? wait_why : "", name, tid,
+            render ? " (render)" : "", sc ? "CAMBIO" : "igual", e->wrote & 1 ? " por-arena" : "",
+            e->wrote & 2 ? " por-tex" : "", dc ? "CAMBIO" : "igual", e->wrote & 4 ? " por-arena" : "",
+            e->wrote & 8 ? " por-tex" : "");
+        for (int j = 0; j < e->nsh; j++)
+            LOG("[lector] copia %llu rango de %s %016llx %s %u B\n", U(e->n), lec_stage(e->sh[j].stage), U(e->sh[j].hash),
+                e->sh[j].bound ? "ligado" : "aprendido", e->sh[j].len);
+    }
+    e->live = false;
+    atomic_fetch_sub(&lec_live, 1);
+}
+
+static void lec_landed(uint64_t done, int via) {
+    if (!atomic_load_explicit(&lec_live, memory_order_relaxed)) return;
+    pthread_mutex_lock(&lec_lock);
+    for (int i = 0; i < LEC_N; i++)
+        if (lec_ent[i].live && lec_ent[i].p <= done) lec_close(&lec_ent[i], via);
+    pthread_mutex_unlock(&lec_lock);
+}
+
+// Latest pending write over [a, a + size): the arena's / shaders' (*gc), textures' (*wb), an open pass's target (*pass)
+static void lec_pending(uint64_t a, uint64_t size, uint64_t *gc, uint64_t *wb, bool *pass) {
+    *gc = *wb = 0;
+    *pass = false;
+    lite_lock(&gc_lock, LL_GC);
+    for (int i = 0; i < gc_nback; i++)
+        if (lec_ov(a, size, gc_back[i].addr, gc_back[i].len) && gc_back[i].seq > *gc) *gc = gc_back[i].seq;
+    pthread_mutex_unlock(&gc_lock);
+    pthread_mutex_lock(&wb_lock);
+    for (int i = 0; i < WB_SLOTS; i++) {
+        const WbEntry *w = &wb_ent[i];
+        if (!w->busy) continue;
+        uint64_t row = w->pitch ? w->pitch : ((uint64_t)w->wb * w->bpb + 63) & ~63ull;
+        uint64_t gob = 8ull << w->bh, rows = w->pitch ? w->hb : (w->hb + gob - 1) / gob * gob;
+        if (lec_ov(a, size, w->addr, row * rows) && w->seq > *wb) *wb = w->seq;
+    }
+    pthread_mutex_unlock(&wb_lock);
+    for (int i = 0; i < wb_npass; i++)
+        if (lec_ov(a, size, wb_pass[i]->addr, tegra_total_size(&wb_pass[i]->layout))) *pass = true;
+}
+
+// The CPU-path copy, measured: false (too large): the caller copies as always
+static bool lec_copy(uint64_t src, uint64_t dst, uint64_t size) {
+    if (!size || size > LEC_MAX) {
+        pthread_mutex_lock(&lec_lock);
+        lec.big++;
+        pthread_mutex_unlock(&lec_lock);
+        return false;
+    }
+    lec_use(src, size, LEC_COPY);  // (a chain, or the same destination again, before the earlier one landed)
+    lec_use(dst, size, LEC_COPY);
+    uint64_t sgc, swb, dgc, dwb;
+    bool spass, dpass, slot = false, stored = false;
+    lec_pending(src, size, &sgc, &swb, &spass);
+    lec_pending(dst, size, &dgc, &dwb, &dpass);
+    if (src >= HEAP_BASE) {
+        lite_lock(&gc_lock, LL_GC);
+        GaRes *g = gres_get(src - HEAP_BASE, src - HEAP_BASE + size, false);
+        if (g) slot = true, stored = g->stored;
+        pthread_mutex_unlock(&gc_lock);
+    }
+    pthread_mutex_lock(&lec_lock);
+    LecEnt *e = NULL;
+    bool overlap = false;
+    for (int i = 0; i < LEC_N; i++) {
+        LecEnt *o = &lec_ent[i];
+        if (!o->live) { if (!e) e = o; continue; }
+        if (lec_ov(dst, size, o->dst, o->size) || lec_ov(dst, size, o->src, o->size) || lec_ov(src, size, o->dst, o->size))
+            overlap = true;
+    }
+    if (!e) {  // (all waiting: the oldest is dropped)
+        e = &lec_ent[0];
+        for (int i = 1; i < LEC_N; i++) if (lec_ent[i].n < e->n) e = &lec_ent[i];
+        lec.lost++;
+        atomic_fetch_sub(&lec_live, 1);
+    }
+    int c = size != LEC_WATCHED;
+    e->n = ++lec.copies, e->frame = renderer_present_count();
+    lec.s[c].made++, lec.blk_made[c]++;
+    e->src = src, e->dst = dst, e->size = (uint32_t)size, e->p = vk_pending_seq();
+    e->src_gc = sgc, e->src_wb = swb, e->dst_gc = dgc, e->dst_wb = dwb, e->src_pass = spass, e->dst_pass = dpass;
+    e->slot = slot, e->stored = stored, e->overlap = overlap, e->nsh = 0;
+    e->used = e->late = e->wrote = 0, e->ahead = 0, e->snap_n[0] = e->snap_n[1] = 0;
+    e->ok = slot && sgc && !swb && !spass && !(dgc || dwb || dpass) && !overlap;
+    memcpy(e->src0, (const void *)(uintptr_t)src, size);
+    memmove((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, size);
+    memcpy(e->after, (const void *)(uintptr_t)dst, size);
+    e->live = true;
+    atomic_fetch_add(&lec_live, 1);
+    if (lec_nfr < LEC_FR) lec_fr[lec_nfr].p = e->p, lec_fr[lec_nfr].c = c, lec_fr[lec_nfr++].draws = stat_draws;
+    else lec.fr_full++;
+    pthread_mutex_unlock(&lec_lock);
+    guest_copy_invalidate(dst, dst + size);  // (later bindings read it again - and are counted)
+    return true;
+}
+
+static void lec_report(int c) {  // under lec_lock
+    const LecStats *s = &lec.s[c];
+    const char *t = c ? "otras" : "304";
+    LOG("[lector %s] seguidas %llu aterrizadas %llu | origen pendiente: arena %llu textura %llu pase %llu ninguno %llu | en "
+        "un hueco %llu (con store %llu) | destino pendiente: arena %llu textura %llu pase %llu\n", t, U(s->made), U(s->landed),
+        U(s->src_gc), U(s->src_wb), U(s->src_pass), U(s->src_none), U(s->slot), U(s->stored), U(s->dst_gc), U(s->dst_wb),
+        U(s->dst_pass));
+    LOG("[lector %s] diferibles %llu | no: sin hueco %llu, origen textura/pase %llu, sin escritura de arena %llu, destino "
+        "pendiente %llu, solape %llu\n", t, U(s->ok), U(s->no_slot), U(s->no_tex), U(s->no_arena), U(s->no_dst), U(s->no_overlap));
+    LOG("[lector %s] antes de aterrizar: sin uso %llu + uso firme %llu + solo rangos %llu | ya sin espera: %llu (firme "
+        "%llu) | diferibles con uso firme %llu, solo rangos %llu\n", t, U(s->free_), U(s->solid), U(s->range), U(s->late),
+        U(s->late_solid), U(s->ok_solid), U(s->ok_range));
+    for (int k = 0; k < LEC_KINDS; k++)
+        if (s->kind[k]) LOG("[lector %s]   %s: %llu copias\n", t, lec_name[k], U(s->kind[k]));
+    LOG("[lector %s] envios tras P en el uso: 0:%llu 1:%llu 2:%llu 3+:%llu\n", t, U(s->ahead[0]), U(s->ahead[1]),
+        U(s->ahead[2]), U(s->ahead[3]));
+    LOG("[lector %s] origen cambio: con escritura GPU pendiente %llu de %llu, sin ella %llu de %llu (al retirar arena %llu, "
+        "textura %llu) | destino cambio %llu (arena %llu, textura %llu, otro %llu)\n", t, U(s->pend_chg), U(s->pend_all),
+        U(s->idle_chg), U(s->idle_all), U(s->chg_gc), U(s->chg_wb), U(s->dst_chg), U(s->dst_gc_chg), U(s->dst_wb_chg),
+        U(s->dst_other));
+    LOG("[lector %s] P en el frame (cuartos de envios): %llu %llu %llu %llu, ultimo envio %llu de %llu, dibujos hechos "
+        "%llu%%\n", t, U(s->q[0]), U(s->q[1]), U(s->q[2]), U(s->q[3]), U(s->last), U(s->posn),
+        U(s->draws_n ? s->draws_pct / s->draws_n : 0));
+    for (int v = 0; v < LEC_VIAS; v++)
+        if (s->via[v][0] || s->via[v][1])
+            LOG("[lector %s] aterrizan por %s: hilo de render %llu, otros hilos %llu\n", t, lec_via_name[v], U(s->via[v][0]),
+                U(s->via[v][1]));
+}
+
+void vk_lec_frame_end(void) {  // render thread
+    if (!lec_on) return;
+    static uint64_t first = 1, draws0, frames;
+    atomic_store(&lec_render_tid, (int)pthread_gettid_np(pthread_self()));
+    uint64_t last = vk_pending_seq() - 1, draws = stat_draws;
+    pthread_mutex_lock(&lec_lock);
+    for (int i = 0; i < lec_nfr; i++) {
+        LecStats *s = &lec.s[lec_fr[i].c];
+        uint64_t p = lec_fr[i].p, len = last >= first ? last - first + 1 : 1;
+        uint64_t q = p > first ? (p - first) * 4 / len : 0;
+        s->q[q < 4 ? q : 3]++, s->last += p >= last, s->posn++;
+        if (draws > draws0 && lec_fr[i].draws >= draws0 && lec_fr[i].draws <= draws)  // (stat_draws is reset now and then)
+            s->draws_pct += (lec_fr[i].draws - draws0) * 100 / (draws - draws0), s->draws_n++;
+    }
+    lec_nfr = 0;
+    first = last + 1, draws0 = draws;
+    if (++frames % 120 == 0) {
+        LOG("[lector] f%llu bloque: copias nuevas 304 B %llu, otras %llu | en vuelo %d | perdidas: sin hueco %llu, >4KB con "
+            "flush %llu, lista de frame %llu, shader %llu, direcciones %llu | retiradas solo-arena que tocaron una copia "
+            "%llu\n", U(renderer_present_count()), U(lec.blk_made[0]), U(lec.blk_made[1]), atomic_load(&lec_live),
+            U(lec.lost), U(lec.big), U(lec.fr_full), U(lec.sh_full), U(lec.pair_full), U(lec.trans_only));
+        lec_report(0);
+        if (lec.s[1].made) lec_report(1);
+        for (int k = 0; k < LEC_PAIRS && lec.pair[k].n; k++)
+            LOG("[lector 304] direcciones %llx->%llx: %llu\n", U(lec.pair[k].src), U(lec.pair[k].dst), U(lec.pair[k].n));
+        for (int k = 0; k < LEC_SHTAB && lec.sh[k].copies; k++)
+            LOG("[lector 304] solo rangos: %s %016llx %s, rango minimo %u B: %llu copias\n", lec_stage(lec.sh[k].stage),
+                U(lec.sh[k].hash), lec.sh[k].bound ? "ligado" : "aprendido", lec.sh[k].minlen, U(lec.sh[k].copies));
+        lec.blk_made[0] = lec.blk_made[1] = lec.blk_lines = 0;
+    }
+    pthread_mutex_unlock(&lec_lock);
+}
+#undef U
+#endif
+
 static void exec_list(uint64_t handle, int depth) {
     uint64_t p = handle;
     for (int guard = 0; guard < 10000000; guard++) {
@@ -12866,6 +13282,7 @@ static void exec_list(uint64_t handle, int depth) {
         case CMD_DRAW_ELEMENTS: draw(r, true); split_long_pass(); break;
         case CMD_UPDATE_UNIFORM_BUFFER: {
             uint64_t dst = r->x[0] + r->x[2], sz = r->x[3];
+            LEC_USE(dst, sz, LEC_UPD);
             if (ct_on()) LOG("[ct] ubo-update %llx + %llx size %llx%s\n", (unsigned long long)r->x[0], (unsigned long long)r->x[2],
                              (unsigned long long)sz, sz && memcmp((const void *)(uintptr_t)dst, x, sz) ? "" : " (same)");
             if (sz && memcmp((const void *)(uintptr_t)dst, x, sz)) {
@@ -13011,6 +13428,9 @@ static void exec_list(uint64_t handle, int depth) {
                     break;
                 }
             }
+#ifdef __ANDROID__
+            if (lec_on && lec_copy(r->x[0], r->x[1], r->x[2])) break;
+#endif
             if (AB("noflush") != 1 && !getenv("LARECOMP_BUFCOPY_NOFLUSH")) renderer_flush();
             memmove((void *)(uintptr_t)r->x[1], (void *)(uintptr_t)r->x[0], r->x[2]);
             break;
