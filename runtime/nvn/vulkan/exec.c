@@ -12616,7 +12616,8 @@ void renderer_save_texture_tex(TexBackend *b, const char *path) {
 // the start of a pass: unsafe, what they cost), copy (feedback copies instead of in-place reads), chunk (submissions
 // every 0.5 ms of translation instead of LARECOMP_VK_CHUNK_US), nosubmit (neither the long-pass split nor the chunks),
 // sgsrfetch (the scene upscale's SGSR 1 with texelFetch, as on Turnip), noflush (the CPU buffer copy doesn't wait for
-// the GPU: stale bytes, a ceiling measurement; the [lite] lines are cut at each switch). -1: not under test.
+// the GPU: stale bytes, a ceiling measurement), soloenvio (the same copy submits without waiting: stale bytes too).
+// The [lite] lines are cut at each switch. -1: not under test.
 int vk_ab(const char *what) {
     int n = ab_n;
     static char w[32];
@@ -13437,7 +13438,10 @@ static void exec_list(uint64_t handle, int depth) {
 #ifdef __ANDROID__
             if (lec_on && lec_copy(r->x[0], r->x[1], r->x[2])) break;
 #endif
-            if (AB("noflush") != 1 && !getenv("LARECOMP_BUFCOPY_NOFLUSH")) renderer_flush();
+            // (soloenvio, a measurement: the submission without its wait - stale bytes, as noflush; what is left of
+            // noflush's gain is the ceiling of any copy that has to submit here. LARECOMP_BUFCOPY_SOLOENVIO: always)
+            if (AB("soloenvio") == 1 || getenv("LARECOMP_BUFCOPY_SOLOENVIO")) renderer_submit();
+            else if (AB("noflush") != 1 && !getenv("LARECOMP_BUFCOPY_NOFLUSH")) renderer_flush();
             {
                 const char *ws = rt_watch_site("copia");
                 memmove((void *)(uintptr_t)r->x[1], (void *)(uintptr_t)r->x[0], r->x[2]);
