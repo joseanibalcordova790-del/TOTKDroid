@@ -1989,9 +1989,9 @@ static bool bcopy_pending(uint64_t lo, uint64_t hi) {  // (render thread) drops 
 }
 
 #ifdef __ANDROID__
-// ---- The CPU buffer copy as a snapshot on the GPU (prototype, off by default; LARECOMP_BUFCOPY_FOTO=1 or
-// LARECOMP_AB=<frames>:foto). The copy the CPU path waits for (copy mode: what a shader stored is in the arena until
-// its write-back lands) is recorded as a GPU copy of the source's arena slot into a buffer of its own and submitted
+// ---- The CPU buffer copy as a snapshot on the GPU (prototype, on by default; LARECOMP_BUFCOPY_FOTO=0: off;
+// LARECOMP_AB=<frames>:foto alternates it). The copy the CPU path waits for (copy mode: what a shader stored is in the
+// arena until its write-back lands) is recorded as a GPU copy of the source's arena slot into a buffer of its own and submitted
 // without waiting. Until that submission is done, what the GPU reads of the destination gets the snapshot laid over
 // its copy (foto_copia, gres_sync, the resident slots); once done, the snapshot goes into guest memory (foto_retira).
 // Both write only the 4-byte words the CPU left as they were when the copy was recorded: the CPU's later writes win.
@@ -13761,10 +13761,18 @@ static void exec_list(uint64_t handle, int depth) {
             }
 #ifdef __ANDROID__
             if (lec_on && lec_copy(r->x[0], r->x[1], r->x[2])) break;
-            {   // the copy as a snapshot on the GPU (foto_*): off unless asked
+            {   // the copy as a snapshot on the GPU (foto_*): on unless LARECOMP_BUFCOPY_FOTO=0; under
+                // LARECOMP_AB=<frames>:foto the switch decides. The CPU path's measurements (soloenvio, noflush) turn
+                // it off too, unless it is asked for: the snapshot would take the copy before they see it
                 static int foto = -1;
-                if (foto < 0) foto = getenv("LARECOMP_BUFCOPY_FOTO") && atoi(getenv("LARECOMP_BUFCOPY_FOTO"));
-                if ((foto || AB("foto") == 1) && foto_graba(r->x[0], r->x[1], r->x[2])) break;
+                if (foto < 0) {
+                    const char *e = getenv("LARECOMP_BUFCOPY_FOTO");
+                    foto = e ? atoi(e) != 0
+                             : !getenv("LARECOMP_BUFCOPY_SOLOENVIO") && !getenv("LARECOMP_BUFCOPY_NOFLUSH") &&
+                                   AB("soloenvio") < 0 && AB("noflush") < 0;
+                }
+                int ab = AB("foto");
+                if ((ab < 0 ? foto : ab) && foto_graba(r->x[0], r->x[1], r->x[2])) break;
             }
 #endif
             // (soloenvio, a measurement: the submission without its wait - stale bytes, as noflush; what is left of
