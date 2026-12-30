@@ -518,6 +518,7 @@ static uint64_t hch_size;  // (the heap in blocks: bytes a block, 0 one buffer -
 static VkSpan gc_span;    // this draw's / dispatch's copy, gc_size bytes (0: none)
 static uint64_t gc_size;
 static void gcopy_retire(uint64_t done);
+static void foto_retira(uint64_t done);
 static void ga_flush_dirty(void);
 static void ga_invalidate(const void *p, uint64_t len);
 #endif
@@ -1151,6 +1152,7 @@ static void cq_resolve_done(uint64_t done) {  // every slot whose submission is 
     wb_apply(done);
 #ifdef __ANDROID__
     if (lec_on) lec_landed(done, lec_via);
+    foto_retira(done);  // (after the two above, before the events say the work is done)
 #endif
     uint64_t m2 = fm_on ? fm_cpu() : 0;
     gmem_invalidate_done(done);
@@ -1986,6 +1988,159 @@ static bool bcopy_pending(uint64_t lo, uint64_t hi) {  // (render thread) drops 
     return hit;
 }
 
+#ifdef __ANDROID__
+// ---- The CPU buffer copy as a snapshot on the GPU (prototype, off by default; LARECOMP_BUFCOPY_FOTO=1 or
+// LARECOMP_AB=<frames>:foto). The copy the CPU path waits for (copy mode: what a shader stored is in the arena until
+// its write-back lands) is recorded as a GPU copy of the source's arena slot into a buffer of its own and submitted
+// without waiting. Until that submission is done, what the GPU reads of the destination gets the snapshot laid over
+// its copy (foto_copia, gres_sync, the resident slots); once done, the snapshot goes into guest memory (foto_retira).
+// Both write only the 4-byte words the CPU left as they were when the copy was recorded: the CPU's later writes win.
+// Words, not bytes: comparing bytes would take a float the CPU rewrote for untouched wherever a byte of it kept its
+// value, and tear it. A reader that can't be covered turns the prototype off for the session (foto_sin_cubrir).
+// LARECOMP_BUFCOPY_FOTO_ESPERA=1: the sync lag's wait covers the pending snapshots (objects.c, nvnSyncWait).
+#define FOTO_N 16
+#define FOTO_MAX 4096
+typedef struct { uint64_t seq, dst; uint32_t n; uint32_t pre[FOTO_MAX / 4]; } Foto;  // (n: 4-byte words)
+static Foto foto_q[FOTO_N];                  // (a FIFO: seq never decreases)
+static int foto_head;
+static _Atomic int foto_pend;                // (added by the render thread, retired by any: under foto_lock)
+static pthread_mutex_t foto_lock = PTHREAD_MUTEX_INITIALIZER;  // (order: foto_lock before gc_lock; its waits counted as "candado gc")
+static uint64_t foto_lo, foto_hi;            // (render thread: covers every pending destination)
+static VkBuffer foto_buf;                    // (FOTO_N slots of FOTO_MAX bytes, host-cached; a slot per foto_q entry)
+static VmaAllocation foto_mem;
+static uint8_t *foto_ptr;
+static _Atomic int foto_off;                 // (an uncovered reader: no more snapshots)
+enum { FW_SIN_ARENA, FW_CPU_ORIGEN, FW_PENDIENTE, FW_LLENA, FW_RANGO, FW_N };
+static uint64_t foto_rec, foto_ret, foto_kept, foto_sync, foto_uncov, foto_dst_gpu, foto_no[FW_N];
+static int foto_peak;
+
+// (render thread) may [addr, addr + size) touch a pending destination? Cheap, no lock; errs on the side of yes
+static inline bool foto_cerca(uint64_t addr, uint64_t size) {
+    return atomic_load_explicit(&foto_pend, memory_order_acquire) && addr < foto_hi && foto_lo < addr + size;
+}
+
+// (under foto_lock) does a pending snapshot's destination overlap [addr, addr + size)?
+static bool foto_toca_(uint64_t addr, uint64_t size) {
+    int n = atomic_load_explicit(&foto_pend, memory_order_relaxed);
+    for (int i = 0; i < n; i++) {
+        const Foto *f = &foto_q[(foto_head + i) % FOTO_N];
+        if (f->dst < addr + size && addr < f->dst + f->n * 4ull) return true;
+    }
+    return false;
+}
+
+static bool foto_toca(uint64_t addr, uint64_t size) {
+    if (!foto_cerca(addr, size)) return false;
+    lite_lock(&foto_lock, LL_GC);
+    bool hit = foto_toca_(addr, size);
+    pthread_mutex_unlock(&foto_lock);
+    return hit;
+}
+
+// (under foto_lock, render thread) db at doff holds guest [addr, addr + size) as the CPU has it: the pending snapshots
+// copied over it, oldest first
+static void foto_encima_(VkCommandBuffer cb, VkBuffer db, VkDeviceSize doff, uint64_t addr, uint64_t size) {
+    static VkBufferCopy cp[FOTO_MAX / 4];
+    int n = atomic_load_explicit(&foto_pend, memory_order_relaxed);
+    for (int i = 0; i < n; i++) {
+        int slot = (foto_head + i) % FOTO_N;
+        const Foto *f = &foto_q[slot];
+        const volatile uint32_t *g = (const volatile uint32_t *)(uintptr_t)f->dst;
+        uint32_t nc = 0;
+        for (uint32_t w = 0; w < f->n; w++) {
+            uint64_t a = f->dst + w * 4ull;
+            if (a < addr || a + 4 > addr + size || g[w] != f->pre[w]) continue;
+            VkBufferCopy c = {(VkDeviceSize)slot * FOTO_MAX + w * 4ull, doff + (a - addr), 4};
+            if (nc && cp[nc - 1].srcOffset + cp[nc - 1].size == c.srcOffset &&
+                cp[nc - 1].dstOffset + cp[nc - 1].size == c.dstOffset)
+                cp[nc - 1].size += 4;
+            else cp[nc++] = c;
+        }
+        if (!nc) continue;
+        vk_full_barrier(cb);  // (over what was just copied there)
+        vkCmdCopyBuffer(cb, foto_buf, db, nc, cp);
+    }
+}
+
+// (render thread) memcpy of guest [addr, addr + size) into dp (db at doff), with the snapshots over it. Under the
+// lock: a retirement between the two would leave the old bytes and nothing laid over them
+static void foto_copia(VkBuffer db, VkDeviceSize doff, void *dp, uint64_t addr, uint64_t size) {
+    if (!foto_cerca(addr, size)) { memcpy(dp, (const void *)(uintptr_t)addr, size); return; }
+    VkCommandBuffer up = vk_upload_cmd();  // (before the lock: taking a slot may wait, and retire)
+    lite_lock(&foto_lock, LL_GC);
+    memcpy(dp, (const void *)(uintptr_t)addr, size);
+    foto_encima_(up, db, doff, addr, size);
+    pthread_mutex_unlock(&foto_lock);
+}
+
+// Submissions up to done are finished: their snapshots into guest memory, oldest first (any thread)
+static void foto_retira(uint64_t done) {
+    if (!atomic_load_explicit(&foto_pend, memory_order_acquire)) return;
+    lite_lock(&foto_lock, LL_GC);
+    int n = atomic_load_explicit(&foto_pend, memory_order_relaxed);
+    const char *ws = rt_watch_site("foto");
+    while (n && foto_q[foto_head].seq <= done) {
+        Foto *f = &foto_q[foto_head];
+        vmaInvalidateAllocation(g_vk.vma, foto_mem, (VkDeviceSize)foto_head * FOTO_MAX, f->n * 4ull);
+        const uint32_t *v = (const uint32_t *)(foto_ptr + (size_t)foto_head * FOTO_MAX);
+        uint32_t *g = (uint32_t *)(uintptr_t)f->dst;
+        for (uint32_t w = 0; w < f->n; w++) {
+            uint32_t was = f->pre[w], nv = v[w], cur = was;
+            if (!__atomic_compare_exchange_n(&g[w], &cur, nv, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                if (cur != nv) foto_kept += 4;  // (the CPU's since the copy: it stays)
+                continue;
+            }
+            if (was == nv) continue;
+            // (a later snapshot of the same word saw the value from before this one: not a CPU write)
+            for (int i = 1; i < n; i++) {
+                Foto *o = &foto_q[(foto_head + i) % FOTO_N];
+                uint64_t a = f->dst + w * 4ull;
+                if (a >= o->dst && a < o->dst + o->n * 4ull && o->pre[(a - o->dst) / 4] == was) o->pre[(a - o->dst) / 4] = nv;
+            }
+        }
+        foto_ret++;
+        foto_head = (foto_head + 1) % FOTO_N;
+        n--;
+        atomic_store_explicit(&foto_pend, n, memory_order_release);
+    }
+    rt_watch_site(ws);
+    pthread_mutex_unlock(&foto_lock);
+}
+
+// (render thread, between commands only - never inside a draw) wait for the work and land the snapshots
+static void foto_sincroniza(void) {
+    foto_sync++;
+    wait_why = "foto: sync";
+    renderer_flush();
+}
+
+// A reader that takes the destination's bytes on the CPU: it got the old ones this once; no more snapshots
+static void foto_sin_cubrir(const char *who) {
+    foto_uncov++;
+    if (!atomic_exchange(&foto_off, 1)) LOG("[foto] lector sin cubrir: %s. Foto apagada hasta reiniciar\n", who);
+}
+
+static void foto_reset(void) {
+    lite_lock(&foto_lock, LL_GC);
+    atomic_store(&foto_pend, 0);
+    foto_head = 0;
+    atomic_store(&foto_off, 0);
+    pthread_mutex_unlock(&foto_lock);
+}
+
+// (objects.c, nvnSyncWait) LARECOMP_BUFCOPY_FOTO_ESPERA=1: the newest pending snapshot's submission
+uint64_t vk_foto_espera_seq(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("LARECOMP_BUFCOPY_FOTO_ESPERA") && atoi(getenv("LARECOMP_BUFCOPY_FOTO_ESPERA"));
+    if (!on || !atomic_load(&foto_pend)) return 0;
+    lite_lock(&foto_lock, LL_GC);
+    int n = atomic_load(&foto_pend);
+    uint64_t seq = n ? foto_q[(foto_head + n - 1) % FOTO_N].seq : 0;
+    pthread_mutex_unlock(&foto_lock);
+    return seq;
+}
+#endif
+
 uint64_t prof_gcopy_bytes, prof_gcopy_reused;  // (LARECOMP_VK_PROF: bytes copied, and bytes a copy already made served)
 // (LARECOMP_VK_PROF: bytes copied by kind - shader constants, uniform buffers, vertices - and by where the source is:
 // the heap, the physical memory alias region, elsewhere)
@@ -2023,7 +2178,14 @@ static VkSpan guest_copy(uint64_t addr, uint64_t size, int kind) {
     if (addr >= ALIAS_BASE && addr < ALIAS_BASE + ALIAS_SIZE) prof_gcopy_alias[(addr - ALIAS_BASE) >> 28] += size;
     if (gcopy[slot].seq != seq && gcopy_nactive < GCOPY_TAB) gcopy_active[gcopy_nactive++] = (uint16_t)slot;
     const char *ws = rt_watch_site("guest_copy");
-    VkSpan s = vk_transient_copy((const void *)(uintptr_t)addr, size, 256);
+    VkSpan s;
+#ifdef __ANDROID__
+    if (foto_cerca(addr, size)) {
+        s = vk_transient(size, 256);
+        foto_copia(s.buf, s.off, s.ptr, addr, size);
+    } else
+#endif
+    s = vk_transient_copy((const void *)(uintptr_t)addr, size, 256);
     rt_watch_site(ws);
     static int log_copy = -1, logged_copy;
     if (log_copy < 0) log_copy = getenv("LARECOMP_LOG_GUEST_COPY") != NULL;
@@ -5608,6 +5770,9 @@ static uint64_t shader_texture_handle(int stage, const ShaderTexture *st_) {
     if (st_->bindless) {
         const Range *u = st_->bindless_cbuf >= 3 && st_->bindless_cbuf < 21 ? &st.ubuf[stage][st_->bindless_cbuf - 3] : NULL;  // (cbuf_base 3)
         if (!u || !u->addr || (uint64_t)st_->bindless_offset + 4 > u->size) return 0;
+#ifdef __ANDROID__
+        if (foto_toca(u->addr + st_->bindless_offset, 4)) foto_sin_cubrir("manejador de textura");
+#endif
         return *(const uint32_t *)(uintptr_t)(u->addr + st_->bindless_offset);
     }
     int slot = ((int)st_->handle_offset - 0x20) / 8;
@@ -6514,6 +6679,9 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
     }
     if (up_fix.sx > 0 && (stage == 0 || stage == 1)) {  // (a scaled scene's half-size upsample: up_fix - before the
         VkDescriptorBufferInfo d;                       //  in-place reads, which would bind the game's own values)
+#ifdef __ANDROID__
+        if (foto_toca(r.addr, size)) foto_sin_cubrir("parche de escalado");
+#endif
         if (stage == 0 ? up_patch(r.addr, size, &d) : up_patch_frag(r.addr, size, &d)) return d;
     }
 #ifdef __ANDROID__
@@ -6602,6 +6770,9 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
             }
             float g = widescreen_factor();
             if ((widescreen_allowed() && g > 1.001f) || dy != 0) {
+#ifdef __ANDROID__
+                if (foto_toca(r.addr, size)) foto_sin_cubrir("parche de pantalla ancha");
+#endif
                 // Stage matrix patches in L1-cached stack memory before one sequential write to Write-Combined
                 // transient memory (avoids ARM64 WC read-modify-write stalls on memory type 0).
                 float stack_buf[256];  // (1 KB, float-typed: no aliasing or alignment cast)
@@ -8607,13 +8778,19 @@ static void gres_sync(GaRes *e) {
         // (a write-back landing on another thread - an event poll, the present - moves guest memory and the shadow
         // together under the lock: blocks it has made equal meanwhile aren't the CPU's. The first run of different ones
         // now; the loop goes on from its end)
+        bool foto = foto_cerca(HEAP_BASE + e->lo + s0, n);
+        if (foto) lite_lock(&foto_lock, LL_GC);  // (before gc_lock; held until the snapshots are over the upload)
         lite_lock(&gc_lock, LL_GC);
         uint64_t s1 = s0, e1 = s0 + n;
         while (s1 < e1 && !memcmp(g + s1, e->shadow + s1, 256)) s1 += 256;
         uint64_t e0 = s1;
         while (e0 < e1 && memcmp(g + e0, e->shadow + e0, 256)) e0 += 256;
         b = e0;
-        if (s1 >= e0) { pthread_mutex_unlock(&gc_lock); continue; }
+        if (s1 >= e0) {
+            pthread_mutex_unlock(&gc_lock);
+            if (foto) pthread_mutex_unlock(&foto_lock);
+            continue;
+        }
         s0 = s1, n = e0 - s1;
         if (words && ncap < n / 8 + 1) {  // (every other word at most)
             VkBufferCopy *nw = realloc(cps, (n / 8 + 1) * sizeof *cps);
@@ -8641,6 +8818,10 @@ static void gres_sync(GaRes *e) {
         VkBufferCopy cp = {sp.off, e->off + s0, n};
         if (words && nc) copy_buffer(up, sp.buf, ga_buf, nc, cps);
         else if (!words) copy_buffer(up, sp.buf, ga_buf, 1, &cp);
+        if (foto) {
+            foto_encima_(up, ga_buf, e->off + s0, HEAP_BASE + e->lo + s0, n);
+            pthread_mutex_unlock(&foto_lock);
+        }
         stat_gres_sync += n;
     }
 }
@@ -8885,7 +9066,7 @@ static uint64_t ga_load_copy(uint64_t at, uint64_t size) {
         return cache[slot].off;
     uint64_t off = ga_ring(size);
     if (off == ~0ull) return off;
-    memcpy(ga_ptr + off, src, size);
+    foto_copia(ga_buf, off, ga_ptr + off, HEAP_BASE + at, size);
     ga_wrote(off, size);
     cache[slot].at = at; cache[slot].size = size; cache[slot].off = off;
     cache[slot].seq = seq; cache[slot].gen = gcopy_gen; cache[slot].valid = true;
@@ -9052,6 +9233,7 @@ static VkDescriptorBufferInfo gmiss_info(void) {
 
 static void gres_reset(void) {
     gres_gen++;
+    foto_reset();
     lite_lock(&gc_lock, LL_GC);
     for (int i = 0; i < gc_nback; i++) free(gc_back[i].pre);
     free(gc_back);
@@ -9205,6 +9387,102 @@ static bool gc_memo_key(unsigned stage_mask, bool fill) {  // (fill: store this 
     return true;
 }
 static void gcopy_prepare_(unsigned stage_mask, bool store);
+// The snapshot itself (foto_*, above): false - not possible for this copy, the CPU path instead (counted in why)
+static bool foto_graba(uint64_t src, uint64_t dst, uint64_t size) {
+    if (!gcopy_mode || gres_state != 1 || atomic_load(&foto_off)) return false;
+    if (!size || size > FOTO_MAX || ((src | dst | size) & 3) || src < HEAP_BASE || dst < HEAP_BASE ||
+        src - HEAP_BASE + size > HEAP_MAX || dst - HEAP_BASE + size > HEAP_MAX || (src < dst + size && dst < src + size)) {
+        foto_no[FW_RANGO]++;
+        return false;
+    }
+    // the source: in one resident slot a shader has stored into, with the CPU's bytes already in it. Looked at without
+    // a lock: a write-back landing meanwhile can only make them look different (it writes guest memory and then the
+    // shadow), and then they are compared again under gc_lock. Plain write-backs (no shadow) aren't looked for: with
+    // the arena on they only exist with LARECOMP_GCOPY_FALLBACK=1, and with that there is no snapshot
+    static int fallback = -1;
+    if (fallback < 0) fallback = getenv("LARECOMP_GCOPY_FALLBACK") && atoi(getenv("LARECOMP_GCOPY_FALLBACK"));
+    if (fallback) return false;
+    GaRes *e = gres_get(src - HEAP_BASE, src - HEAP_BASE + size, false);
+    if (!e || !e->stored) { foto_no[FW_SIN_ARENA]++; return false; }
+    uint64_t so = src - HEAP_BASE - e->lo;
+    if (memcmp((const void *)(uintptr_t)src, e->shadow + so, size)) {
+        lite_lock(&gc_lock, LL_GC);
+        bool cpu = memcmp((const void *)(uintptr_t)src, e->shadow + so, size) != 0;
+        pthread_mutex_unlock(&gc_lock);
+        if (cpu) { foto_no[FW_CPU_ORIGEN]++; return false; }
+    }
+    bool dstw = false;  // (the destination in a range bound for storing, not landed yet: a counter, never waited for)
+    if (!pthread_mutex_trylock(&gc_lock)) {
+        for (int i = 0; i < gc_nback && !dstw; i++)
+            dstw = gc_back[i].addr < dst + size && dst < gc_back[i].addr + gc_back[i].len;
+        pthread_mutex_unlock(&gc_lock);
+    }
+    // a texture read back into the source and not landed. No wb_lock (wb_apply holds it while it swizzles): the render
+    // thread alone fills the entries, others only clear busy - one seen busy by mistake just takes the CPU path
+    bool pend = false;
+    for (int i = 0; i < WB_SLOTS && !pend; i++) {
+        const WbEntry *w = &wb_ent[i];
+        if (!__atomic_load_n(&w->busy, __ATOMIC_ACQUIRE)) continue;
+        uint64_t row = w->pitch ? w->pitch : ((uint64_t)w->wb * w->bpb + 63) & ~63ull;
+        uint64_t gob = 8ull << w->bh, rows = w->pitch ? w->hb : (w->hb + gob - 1) / gob * gob;
+        pend = w->addr < src + size && src < w->addr + row * rows;
+    }
+    for (int i = 0; i < wb_npass && !pend; i++)
+        pend = wb_pass[i]->addr < src + size && src < wb_pass[i]->addr + tegra_total_size(&wb_pass[i]->layout);
+    if (pend || foto_toca(src, size)) { foto_no[FW_PENDIENTE]++; return false; }  // (or a snapshot's destination)
+    if (!foto_buf) {
+        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = (VkDeviceSize)FOTO_N * FOTO_MAX,
+                                 .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                                      .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
+        VmaAllocationInfo info;
+        VK_CHECK(vmaCreateBuffer(g_vk.vma, &bi, &ai, &foto_buf, &foto_mem, &info));
+        foto_ptr = info.pMappedData;
+    }
+    if (atomic_load(&foto_pend) >= FOTO_N) { foto_no[FW_LLENA]++; return false; }
+    vk_end_pass();
+    VkCommandBuffer cb = vk_cmd();  // (before the lock: taking a slot may wait, and retire)
+    lite_lock(&foto_lock, LL_GC);
+    int n = atomic_load(&foto_pend), slot = (foto_head + n) % FOTO_N;
+    Foto *f = &foto_q[slot];
+    f->seq = vk_pending_seq();
+    f->dst = dst;
+    f->n = (uint32_t)(size / 4);
+    memcpy(f->pre, (const void *)(uintptr_t)dst, size);
+    vk_full_barrier(cb);
+    VkBufferCopy in = {e->off + so, (VkDeviceSize)slot * FOTO_MAX, size};
+    vkCmdCopyBuffer(cb, ga_buf, foto_buf, 1, &in);
+    vk_full_barrier(cb);
+    for (int i = 0; i < ga_nres; i++) {  // (resident slots over the destination: no upload would bring them up to date)
+        const GaRes *d = &ga_res[i];
+        if (!d->live) continue;
+        uint64_t lo = HEAP_BASE + d->lo > dst ? HEAP_BASE + d->lo : dst;
+        uint64_t hi = HEAP_BASE + d->hi < dst + size ? HEAP_BASE + d->hi : dst + size;
+        if (lo >= hi) continue;
+        VkBufferCopy out = {(VkDeviceSize)slot * FOTO_MAX + (lo - dst), d->off + (lo - HEAP_BASE - d->lo), hi - lo};
+        vkCmdCopyBuffer(cb, foto_buf, ga_buf, 1, &out);
+    }
+    vk_full_barrier(cb);
+    VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                           .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+                           .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT};
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+    vkCmdPipelineBarrier2(cb, &di);
+    if (!n) foto_lo = dst, foto_hi = dst + size;
+    else {
+        if (dst < foto_lo) foto_lo = dst;
+        if (dst + size > foto_hi) foto_hi = dst + size;
+    }
+    atomic_store_explicit(&foto_pend, n + 1, memory_order_release);
+    pthread_mutex_unlock(&foto_lock);
+    foto_rec++;
+    foto_dst_gpu += dstw;
+    if (n + 1 > foto_peak) foto_peak = n + 1;
+    guest_copy_invalidate(dst, dst + size);
+    renderer_submit();  // (a submission of its own end: later ones read the snapshot, and it lands once this is done)
+    return true;
+}
+
 static void gcopy_prepare_memo(unsigned stage_mask, bool store) {
     static int on = -1;
     if (on < 0) on = !getenv("LARECOMP_GCOPY_MEMO") || atoi(getenv("LARECOMP_GCOPY_MEMO")) != 0;
@@ -9277,7 +9555,7 @@ static void gcopy_prepare_(unsigned stage_mask, bool store) {
     uint64_t off = 0, seq = vk_pending_seq();
     for (int i = 0; i < m; i++) {
         uint64_t len = r[i].hi - r[i].lo;
-        memcpy((uint8_t *)gc_span.ptr + off, (const void *)(uintptr_t)(HEAP_BASE + r[i].lo), len);
+        foto_copia(gc_span.buf, gc_span.off + off, (uint8_t *)gc_span.ptr + off, HEAP_BASE + r[i].lo, len);
         gmap_tab[i * 4 + 0] = (uint32_t)r[i].lo;
         gmap_tab[i * 4 + 1] = (uint32_t)len;
         gmap_tab[i * 4 + 2] = (uint32_t)(off >> 2);
@@ -9479,6 +9757,9 @@ static void vc_mark_sbufs(int stage) {
 
 static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
     LEC_USE(addr, size, LEC_VTX);
+#ifdef __ANDROID__
+    if (foto_toca(addr, size)) return false;  // (copied instead, with the snapshot over it)
+#endif
     if (vc_on < 0) {
         const char *e = getenv("LARECOMP_VK_VCACHE");
         vc_on = !e || atoi(e) != 0;
@@ -9644,6 +9925,9 @@ static bool vc_any_gpu(uint64_t addr, uint64_t size) {
 
 static bool guest_direct(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
     LEC_USE(addr, size, LEC_VTX);
+#ifdef __ANDROID__
+    if (foto_toca(addr, size)) return false;  // (copied instead, with the snapshot over it)
+#endif
     static int copy = -1;
     if (copy < 0) copy = getenv("LARECOMP_VK_COPY_VERTICES") != NULL;
 #ifdef __ANDROID__
@@ -11350,6 +11634,9 @@ static void draw_(CmdRec *r, bool indexed) {
         inst = (uint32_t)r->x[6] ? (uint32_t)r->x[6] : 1;
         const void *src = (const void *)(uintptr_t)iaddr;
         LEC_USE(iaddr, (uint64_t)count * (itype == 1 ? 2 : itype == 0 ? 1 : 4), LEC_VTX);
+#ifdef __ANDROID__
+        if (foto_toca(iaddr, (uint64_t)count * (itype == 1 ? 2 : itype == 0 ? 1 : 4))) foto_sin_cubrir("indices");
+#endif
         uint32_t restart = st.prim_restart ? st.restart_index : 0xFFFFFFFFu;
         static int rewrite_on = -1;  // (LARECOMP_NO_RESTART_REWRITE=1: the indices as they are, as before)
         if (rewrite_on < 0) rewrite_on = !getenv("LARECOMP_NO_RESTART_REWRITE");
@@ -11434,7 +11721,11 @@ static void draw_(CmdRec *r, bool indexed) {
             if (v.addr && v.size && reach > v.size && reach <= (1u << 20)) {
                 sp = vk_transient(reach, 16);
                 LEC_USE(v.addr, v.size, LEC_VTX);
+#ifdef __ANDROID__
+                foto_copia(sp.buf, sp.off, sp.ptr, v.addr, v.size);
+#else
                 memcpy(sp.ptr, (const void *)(uintptr_t)v.addr, v.size);
+#endif
                 memset((uint8_t *)sp.ptr + v.size, 0, reach - v.size);
                 VkDeviceSize zoff = sp.off;
                 if (!(ss_on && (ss.vb_known >> s & 1) && ss.vb[s] == sp.buf && ss.vo[s] == zoff)) {
@@ -11900,6 +12191,9 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
     copy_region_dims(t, dst, &fi, rg, &level, &row, &img);
     if (!fi || !fi->bpb) return;
     LEC_USE(src, img * (uint64_t)rg[5], LEC_TEX);
+#ifdef __ANDROID__
+    if (foto_toca(src, img * (uint64_t)rg[5])) foto_sincroniza();
+#endif
     TexBackend *b = vk_tex(t, false);  // prior CPU contents uploaded first
     renderer_mark_gpu_owned(t);
     if (b->aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) return;
@@ -11954,6 +12248,9 @@ static void copy_texture_to_buffer(const TexRefRec *src, uint64_t dst) {
     copy_region_dims(t, src, &fi, rg, &level, &row, &img);
     if (!fi || !fi->bpb || fi->bpb == 3 || row % fi->bpb) return;
     LEC_USE(dst, img * (uint64_t)rg[5], LEC_COPY);
+#ifdef __ANDROID__
+    if (foto_toca(dst, img * (uint64_t)rg[5])) foto_sincroniza();
+#endif
     TexBackend *b = vk_tex(t, false);
     float tsx, tsy;
     renderer_texture_scale(t, &tsx, &tsy);
@@ -12616,7 +12913,8 @@ void renderer_save_texture_tex(TexBackend *b, const char *path) {
 // the start of a pass: unsafe, what they cost), copy (feedback copies instead of in-place reads), chunk (submissions
 // every 0.5 ms of translation instead of LARECOMP_VK_CHUNK_US), nosubmit (neither the long-pass split nor the chunks),
 // sgsrfetch (the scene upscale's SGSR 1 with texelFetch, as on Turnip), noflush (the CPU buffer copy doesn't wait for
-// the GPU: stale bytes, a ceiling measurement), soloenvio (the same copy submits without waiting: stale bytes too).
+// the GPU: stale bytes, a ceiling measurement), soloenvio (the same copy submits without waiting: stale bytes too),
+// foto (the copy as a snapshot on the GPU: foto_graba).
 // The [lite] lines are cut at each switch. -1: not under test.
 int vk_ab(const char *what) {
     int n = ab_n;
@@ -12725,7 +13023,12 @@ static void lec_use(uint64_t addr, uint64_t size, int kind) {
     pthread_mutex_unlock(&lec_lock);
 }
 
-void vk_lec_texture_read(uint64_t addr, uint64_t size) { LEC_USE(addr, size, LEC_TEX); }
+void vk_lec_texture_read(uint64_t addr, uint64_t size) {
+    LEC_USE(addr, size, LEC_TEX);
+#ifdef __ANDROID__
+    if (foto_toca(addr, size)) foto_sin_cubrir("textura");
+#endif
+}
 
 // Which shaders had this range: the stages whose own storage buffers cover the destination (bound), else every stage
 // of the table (bound 0: a learned range, reached through a pointer). Render thread (st), under lec_lock.
@@ -13290,6 +13593,9 @@ static void exec_list(uint64_t handle, int depth) {
         case CMD_UPDATE_UNIFORM_BUFFER: {
             uint64_t dst = r->x[0] + r->x[2], sz = r->x[3];
             LEC_USE(dst, sz, LEC_UPD);
+#ifdef __ANDROID__
+            if (foto_toca(dst, sz)) foto_sincroniza();  // (the update comes after the copy: it must land on top)
+#endif
             if (ct_on()) LOG("[ct] ubo-update %llx + %llx size %llx%s\n", (unsigned long long)r->x[0], (unsigned long long)r->x[2],
                              (unsigned long long)sz, sz && memcmp((const void *)(uintptr_t)dst, x, sz) ? "" : " (same)");
             if (sz && memcmp((const void *)(uintptr_t)dst, x, sz)) {
@@ -13398,6 +13704,24 @@ static void exec_list(uint64_t handle, int depth) {
                     LOG("[vk] bufcopy gpu path refused: off %llu notplaced %llu size %llu pendfull %llu range %llu overlap %llu srcpending %llu blocks %llu\n",
                         (unsigned long long)bc_why[0], (unsigned long long)bc_why[1], (unsigned long long)bc_why[2], (unsigned long long)bc_why[3],
                         (unsigned long long)bc_why[4], (unsigned long long)bc_why[5], (unsigned long long)bc_why[6], (unsigned long long)bc_why[7]);
+#ifdef __ANDROID__
+                    uint64_t no = 0;
+                    for (int i = 0; i < FW_N; i++) no += foto_no[i];
+                    if (foto_rec || no) {
+                        lite_lock(&foto_lock, LL_GC);
+                        uint64_t ret = foto_ret, kept = foto_kept;
+                        int now = atomic_load(&foto_pend);
+                        pthread_mutex_unlock(&foto_lock);
+                        LOG("[foto] frame %llu (total): grabadas %llu, retiradas %llu, en vuelo %d, max %d, respetados %llu B; "
+                            "camino normal: sin arena %llu, CPU en origen %llu, pendiente %llu, llena %llu, rango %llu; "
+                            "sincronizadas %llu, sin cubrir %llu, apagada %d, destino en rango de escritura (visto) %llu\n", (unsigned long long)renderer_present_count(),
+                            (unsigned long long)foto_rec, (unsigned long long)ret, now, foto_peak, (unsigned long long)kept,
+                            (unsigned long long)foto_no[FW_SIN_ARENA], (unsigned long long)foto_no[FW_CPU_ORIGEN],
+                            (unsigned long long)foto_no[FW_PENDIENTE], (unsigned long long)foto_no[FW_LLENA],
+                            (unsigned long long)foto_no[FW_RANGO], (unsigned long long)foto_sync, (unsigned long long)foto_uncov,
+                            atomic_load(&foto_off), (unsigned long long)foto_dst_gpu);
+                    }
+#endif
                 }
             }
             {   // LARECOMP_LOG_BUFCOPY=1: the first 30 (where in the frame, how large: each waits for the GPU here)
@@ -13437,6 +13761,11 @@ static void exec_list(uint64_t handle, int depth) {
             }
 #ifdef __ANDROID__
             if (lec_on && lec_copy(r->x[0], r->x[1], r->x[2])) break;
+            {   // the copy as a snapshot on the GPU (foto_*): off unless asked
+                static int foto = -1;
+                if (foto < 0) foto = getenv("LARECOMP_BUFCOPY_FOTO") && atoi(getenv("LARECOMP_BUFCOPY_FOTO"));
+                if ((foto || AB("foto") == 1) && foto_graba(r->x[0], r->x[1], r->x[2])) break;
+            }
 #endif
             // (soloenvio, a measurement: the submission without its wait - stale bytes, as noflush; what is left of
             // noflush's gain is the ceiling of any copy that has to submit here. LARECOMP_BUFCOPY_SOLOENVIO: always)

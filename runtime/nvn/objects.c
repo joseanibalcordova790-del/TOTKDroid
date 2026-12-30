@@ -436,6 +436,13 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
                 (unsigned long long)raised_wb, (unsigned long long)raised_vamm);
             raised_wb = raised_vamm = 0;
         }
+#ifdef __ANDROID__
+        {   // (LARECOMP_BUFCOPY_FOTO_ESPERA=1: the pending buffer snapshots land before the game goes on)
+            extern uint64_t vk_foto_espera_seq(void);
+            uint64_t f = vk_foto_espera_seq();
+            if (f > target) target = f < seq ? f : seq;
+        }
+#endif
         renderer_wait_seq(target);
     } else
 #endif
