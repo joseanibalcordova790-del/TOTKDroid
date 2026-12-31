@@ -153,6 +153,13 @@ enum { LEC_CONST, LEC_UBO, LEC_VTX, LEC_TEX, LEC_COPY, LEC_UPD, LEC_RLOAD, LEC_R
 static bool lec_on;
 enum { LEC_V_NONE, LEC_V_WAIT, LEC_V_POLL, LEC_V_SLOT, LEC_V_PACE, LEC_V_TRANS, LEC_VIAS };  // who retires
 static __thread int lec_via;
+// (lite, measurement) "candado gc" of the presenting thread by the place that waited for gc_lock, gres_sync's waits by
+// whether its range overlaps what was being retired, and gcopy_retire's time by who called it (lec_via)
+enum { GS_SYNC, GS_ANOTAR, GS_FUSION, GS_BACKS, GS_FOTO, GS_RETIRAR, GS_OTRA, GS_N };
+enum { GV_SOLAPE, GV_LIBRE, GV_SIN, GV_N };
+static __thread uint64_t lt_gs_ns[GS_N], lt_gs_n[GS_N], lt_sy_ns[GV_N], lt_sy_n[GV_N];
+static __thread bool lt_presenta;  // (the thread whose [lite] lines these are)
+static _Atomic uint64_t lite_ret_ns[LEC_VIAS][2], lite_ret_n[LEC_VIAS][2];  // [who][0: that thread, 1: any other]
 static void lec_use(uint64_t addr, uint64_t size, int kind);
 static void lec_snap(int who);
 static void lec_diff(int who);
@@ -3003,6 +3010,15 @@ static void lite_detail(double frame_ms, uint64_t dt_ns, double k, uint64_t cum_
     static uint32_t l_subs, l_measured;
     static uint64_t l_lock[2], l_gcm, l_submit, l_retire, l_retire_all;
     static bool ready;
+    static uint64_t l_gs_ns[GS_N], l_gs_n[GS_N], l_sy_ns[GV_N], l_sy_n[GV_N];
+    static uint64_t l_ret_ns[LEC_VIAS][2], l_ret_n[LEC_VIAS][2];
+    lt_presenta = true;
+    uint64_t ret_ns[LEC_VIAS][2], ret_n[LEC_VIAS][2];
+    for (int v = 0; v < LEC_VIAS; v++)
+        for (int o = 0; o < 2; o++) {
+            ret_ns[v][o] = atomic_load_explicit(&lite_ret_ns[v][o], memory_order_relaxed);
+            ret_n[v][o] = atomic_load_explicit(&lite_ret_n[v][o], memory_order_relaxed);
+        }
     uint64_t replay = rp_tls_wait_ns, delay = lite_run_delay();
     struct rusage ru = {0}, tru = {0};
     getrusage(RUSAGE_SELF, &ru);
@@ -3028,7 +3044,32 @@ static void lite_detail(double frame_ms, uint64_t dt_ns, double k, uint64_t cum_
             (lite_gpu_idle - l_idle) / k, (lite_gpu_up - l_up) / k, lite_subs - l_subs,
             (lite_subs - l_subs) - (lite_measured - l_measured), rss, swap,
             (ru.ru_majflt - l_flt) / secs, (tru.ru_majflt - l_tflt) / secs, tag);
+        double nf = k / 1e6, gs[GS_N], gsn[GS_N], sy[GV_N], syn[GV_N], sum = 0;
+        for (int i = 0; i < GS_N; i++) gs[i] = (lt_gs_ns[i] - l_gs_ns[i]) / k, gsn[i] = (lt_gs_n[i] - l_gs_n[i]) / nf, sum += gs[i];
+        for (int i = 0; i < GV_N; i++) sy[i] = (lt_sy_ns[i] - l_sy_ns[i]) / k, syn[i] = (lt_sy_n[i] - l_sy_n[i]) / nf;
+        double other = (lt_lock[LL_GC] - l_lock[LL_GC]) / k - sum;
+        LOG("[lite-gc] espera render gc_lock ms/frame (veces): sync %.2f (%.2f) anotar %.2f (%.2f) fusion %.2f (%.2f) backs %.2f (%.2f) "
+            "foto %.2f (%.2f) retirar %.2f (%.2f) otra %.2f (%.2f) | foto_lock %.2f%s\n", gs[GS_SYNC], gsn[GS_SYNC], gs[GS_ANOTAR],
+            gsn[GS_ANOTAR], gs[GS_FUSION], gsn[GS_FUSION], gs[GS_BACKS], gsn[GS_BACKS], gs[GS_FOTO], gsn[GS_FOTO],
+            gs[GS_RETIRAR], gsn[GS_RETIRAR], gs[GS_OTRA], gsn[GS_OTRA], other > 0 ? other : 0.0, tag);
+        LOG("[lite-gc-sync] esperas de gres_sync ms/frame (veces): con solape %.2f (%.2f) sin solape %.2f (%.2f) sin retirada %.2f (%.2f)%s\n",
+            sy[GV_SOLAPE], syn[GV_SOLAPE], sy[GV_LIBRE], syn[GV_LIBRE], sy[GV_SIN], syn[GV_SIN], tag);
+        static const char *const via[LEC_VIAS] = {"?", "wait", "poll", "slot", "pace", "trans"};
+        char line[512];
+        size_t o = 0;
+        line[0] = 0;
+        for (int v = 0; v < LEC_VIAS && o < sizeof line - 80; v++) {
+            if (v == LEC_V_NONE) continue;
+            o += (size_t)snprintf(line + o, sizeof line - o, " %s %.2f (%.2f) / %.2f (%.2f)", via[v],
+                (ret_ns[v][0] - l_ret_ns[v][0]) / k, (ret_n[v][0] - l_ret_n[v][0]) / nf,
+                (ret_ns[v][1] - l_ret_ns[v][1]) / k, (ret_n[v][1] - l_ret_n[v][1]) / nf);
+        }
+        LOG("[lite-gc-retira] ms/frame (veces), render / otros:%s%s\n", line, tag);
     }
+    for (int i = 0; i < GS_N; i++) l_gs_ns[i] = lt_gs_ns[i], l_gs_n[i] = lt_gs_n[i];
+    for (int i = 0; i < GV_N; i++) l_sy_ns[i] = lt_sy_ns[i], l_sy_n[i] = lt_sy_n[i];
+    memcpy(l_ret_ns, ret_ns, sizeof l_ret_ns);
+    memcpy(l_ret_n, ret_n, sizeof l_ret_n);
     ready = true;
     for (int i = 0; i < 3; i++) l_req[i] = lt_req[i], l_req_cpu[i] = lt_req_cpu[i];
     for (int i = 0; i < LW_N; i++) l_wait[i] = lt_wait[i];
@@ -9167,6 +9208,57 @@ static void append_resident_writeback(GcBack entry) {
 }
 static pthread_mutex_t gc_lock = PTHREAD_MUTEX_INITIALIZER;
 
+// (lite) lite_lock on gc_lock, the wait counted for the place too
+static void gc_take(int site) {
+    uint64_t t = lt_lock[LL_GC];
+    lite_lock(&gc_lock, LL_GC);
+    if (lt_lock[LL_GC] != t) lt_gs_ns[site] += lt_lock[LL_GC] - t, lt_gs_n[site]++;
+}
+// (lite) the guest ranges of the retirements, each tagged with its number
+typedef struct { uint64_t lo, hi; uint32_t gen; } RetRg;
+static RetRg *ret_rg;               // (under gc_lock)
+static int ret_nrg, ret_cap;
+static _Atomic uint32_t ret_gen;    // retirements with work, finished
+static _Atomic bool ret_keep;       // gres_sync is waiting: the ranges published meanwhile are kept
+// (under gc_lock) what this retirement is about to take; false: nothing
+static bool ret_publish(uint64_t lagged, uint64_t done) {
+    uint32_t gen = atomic_load(&ret_gen) + 1;
+    bool any = false;
+    for (int i = 0; i < gc_nback; i++) {
+        const GcBack *w = &gc_back[i];
+        if (w->seq > (w->shadow ? lagged : done)) continue;
+        if (!any && !atomic_load(&ret_keep)) ret_nrg = 0;
+        any = true;
+        if (ret_nrg == ret_cap) {
+            int cap = ret_cap ? ret_cap * 2 : 1024;
+            RetRg *r = realloc(ret_rg, (size_t)cap * sizeof *r);
+            if (!r) break;
+            ret_rg = r, ret_cap = cap;
+        }
+        ret_rg[ret_nrg++] = (RetRg){w->addr, w->addr + w->len, gen};
+    }
+    return any;
+}
+// gres_sync's lock: if it had to wait, did a retirement that ran meanwhile touch guest [lo, lo + len)?
+static void gc_take_sync(uint64_t lo, uint64_t len) {
+    if (!lite) { pthread_mutex_lock(&gc_lock); return; }
+    atomic_store(&ret_keep, true);
+    uint32_t g0 = atomic_load(&ret_gen);
+    uint64_t t = lt_lock[LL_GC];
+    gc_take(GS_SYNC);
+    atomic_store(&ret_keep, false);
+    uint64_t ns = lt_lock[LL_GC] - t;
+    if (!ns) return;
+    bool any = false, hit = false;
+    for (int i = 0; i < ret_nrg && !hit; i++) {
+        if (ret_rg[i].gen <= g0) continue;
+        any = true;
+        hit = ret_rg[i].lo < lo + len && lo < ret_rg[i].hi;
+    }
+    int c = hit ? GV_SOLAPE : any ? GV_LIBRE : GV_SIN;
+    lt_sy_ns[c] += ns, lt_sy_n[c]++;
+}
+
 // One 256-byte block of the arena back into guest memory: only the 8-byte words the GPU changed (src against the
 // shadow), each with a compare-and-swap that expects the shadow's value, so a word the game's threads wrote since -
 // even while this runs - stays theirs. The check before (gcopy_retire: the CPU didn't write the block) and a plain
@@ -9413,9 +9505,10 @@ static void gcopy_retire(uint64_t done) {
         if (lag < 0) lag = getenv("LARECOMP_GC_LAG") ? atoi(getenv("LARECOMP_GC_LAG")) : 0;
         lagged = lag && done > (uint64_t)lag ? done - (uint64_t)lag : lag ? 0 : done;
     }
-    lite_lock(&gc_lock, LL_GC);
+    gc_take(GS_RETIRAR);
     uint64_t w0 = fm_on ? plat_now_ns() : 0;
     uint64_t r0 = lite ? SDL_GetTicksNS() : 0;
+    bool anota = lite && ret_publish(lagged, done);
     if (lec_on) lec_snap(0);
     int mt = gcm_plan(lagged);
     uint32_t pg = 0;  // (primera pagina de esta entrada en gcm_clean)
@@ -9476,6 +9569,11 @@ static void gcopy_retire(uint64_t done) {
         uint64_t ns = SDL_GetTicksNS() - r0;
         lt_retire += ns;
         atomic_fetch_add_explicit(&lite_retire_all, ns, memory_order_relaxed);
+        if (anota) {
+            atomic_fetch_add_explicit(&lite_ret_ns[lec_via][!lt_presenta], ns, memory_order_relaxed);
+            atomic_fetch_add_explicit(&lite_ret_n[lec_via][!lt_presenta], 1, memory_order_relaxed);
+            atomic_fetch_add(&ret_gen, 1);
+        }
     }
     pthread_mutex_unlock(&gc_lock);
 }
@@ -9702,7 +9800,7 @@ static void gres_sync(GaRes *e) {
         // now; the loop goes on from its end)
         bool foto = foto_cerca(HEAP_BASE + e->lo + s0, n);
         if (foto) lite_lock(&foto_lock, LL_GC);  // (before gc_lock; held until the snapshots are over the upload)
-        lite_lock(&gc_lock, LL_GC);
+        gc_take_sync(HEAP_BASE + e->lo + s0, n);
         uint64_t s1 = s0, e1 = s0 + n;
         while (s1 < e1 && !memcmp(g + s1, e->shadow + s1, 256)) s1 += 256;
         uint64_t e0 = s1;
@@ -9755,7 +9853,7 @@ static void gres_sync(GaRes *e) {
 // submission is done and no write-back still points into it (gc_back).
 static bool ga_backs_into(uint64_t off, uint64_t len) {  // (a write-back still to come reads arena [off, off + len))
     bool any = false;
-    lite_lock(&gc_lock, LL_GC);
+    gc_take(GS_BACKS);
     for (int i = 0; i < gc_nback && !any; i++) {
         uint64_t s = (uint64_t)(gc_back[i].src - ga_ptr);
         any = s < off + len && off < s + gc_back[i].len;
@@ -9867,7 +9965,7 @@ static GaRes *gres_get_(uint64_t lo, uint64_t hi, bool create, bool fresh) {
             n->stored |= e->stored;
             // (the write-backs still to land move to the new slot's shadow: on the old one, landing left the new slot's
             // range looking written by the CPU, and the next gres_sync put those bytes over newer stores)
-            lite_lock(&gc_lock, LL_GC);
+            gc_take(GS_FUSION);
             uint64_t el = e->hi - e->lo, at_n = e->lo - ulo;
             memcpy(shadow + at_n, e->shadow, el);
             memcpy(bseq + at_n / 256, e->bseq, (el + 255) / 256 * sizeof *bseq);
@@ -10258,7 +10356,7 @@ static bool gres_prepare(const GcRange *r, int m, bool store) {
             // and back into guest memory once done, as on Turnip (where the GPU writes the heap itself): the game
             // also reads what its compute shaders wrote as uniform buffers, vertices and textures, which come from
             // guest memory (gcopy_retire, at the game's waits)
-            lite_lock(&gc_lock, LL_GC);
+            gc_take(GS_ANOTAR);
             const uint8_t *bs = ga_ptr + e->off + (lo - e->lo);
             append_resident_writeback((GcBack){.src = bs, .addr = HEAP_BASE + lo, .len = hi - lo, .seq = vk_pending_seq(),
                 .shadow = e->shadow + (lo - e->lo), .bseq = e->bseq + (lo - e->lo) / 256, .wseq = e->wseq + (lo - e->lo) / 4});
@@ -10309,7 +10407,7 @@ static VkDescriptorBufferInfo gmiss_info(void) {
 static void gres_reset(void) {
     gres_gen++;
     foto_reset();
-    lite_lock(&gc_lock, LL_GC);
+    gc_take(GS_OTRA);
     for (int i = 0; i < gc_nback; i++) free(gc_back[i].pre);
     free(gc_back);
     gc_back = NULL;
@@ -10481,7 +10579,7 @@ static bool foto_graba(uint64_t src, uint64_t dst, uint64_t size) {
     if (!e || !e->stored) { foto_no[FW_SIN_ARENA]++; return false; }
     uint64_t so = src - HEAP_BASE - e->lo;
     if (memcmp((const void *)(uintptr_t)src, e->shadow + so, size)) {
-        lite_lock(&gc_lock, LL_GC);
+        gc_take(GS_FOTO);
         bool cpu = memcmp((const void *)(uintptr_t)src, e->shadow + so, size) != 0;
         pthread_mutex_unlock(&gc_lock);
         if (cpu) { foto_no[FW_CPU_ORIGEN]++; return false; }
@@ -10654,7 +10752,7 @@ static void gcopy_prepare_(unsigned stage_mask, bool store) {
             uint8_t *pre = whole ? NULL : malloc(len);
             if (pre) memcpy(pre, (const uint8_t *)gc_span.ptr + off, len);
             if (!whole && !pre) FATAL("cannot preserve original GPU writeback bytes\n");
-            lite_lock(&gc_lock, LL_GC);
+            gc_take(GS_OTRA);
             append_writeback((GcBack){.src = (const uint8_t *)gc_span.ptr + off, .addr = HEAP_BASE + r[i].lo,
                                       .len = len, .seq = seq, .pre = pre});
             pthread_mutex_unlock(&gc_lock);
