@@ -159,6 +159,10 @@ enum { GS_SYNC, GS_ANOTAR, GS_FUSION, GS_BACKS, GS_FOTO, GS_RETIRAR, GS_OTRA, GS
 enum { GV_SOLAPE, GV_LIBRE, GV_SIN, GV_N };
 static __thread uint64_t lt_gs_ns[GS_N], lt_gs_n[GS_N], lt_sy_ns[GV_N], lt_sy_n[GV_N];
 static __thread bool lt_presenta;  // (the thread whose [lite] lines these are)
+// LARECOMP_GC_NOESPERA=1: vk_transient's retirement is skipped while another thread has gc_lock (gc_skip_ok)
+static __thread bool gc_skip_busy;    // (set around that one call)
+static __thread uint64_t lt_gc_salt;  // (retirements skipped)
+static bool gc_skip_ok(void);
 static _Atomic uint64_t lite_ret_ns[LEC_VIAS][2], lite_ret_n[LEC_VIAS][2];  // [who][0: that thread, 1: any other]
 static void lec_use(uint64_t addr, uint64_t size, int kind);
 static void lec_snap(int who);
@@ -1962,7 +1966,9 @@ VkSpan vk_transient(uint64_t size, uint64_t align) {
     uint64_t done = vk_completed_seq();
 #ifdef __ANDROID__
     lec_via = LEC_V_TRANS;  // (the arena alone: no copy lands here)
+    gc_skip_busy = gc_skip_ok();  // (only where no queued copy reads a ring chunk)
     gcopy_retire(done);  // (copies back out of chunks about to be reused)
+    gc_skip_busy = false;
 #endif
     // Chunks idle for 10 s go back to the driver: a burst of copies (hundreds of MB a frame after a load on a Mali,
     // BOTWRecompAndroid #89) grew the ring for good, and the app's memory with it - 256 MB steps up to the crash in
@@ -3011,7 +3017,7 @@ static void lite_detail(double frame_ms, uint64_t dt_ns, double k, uint64_t cum_
     static uint64_t l_lock[2], l_gcm, l_submit, l_retire, l_retire_all;
     static bool ready;
     static uint64_t l_gs_ns[GS_N], l_gs_n[GS_N], l_sy_ns[GV_N], l_sy_n[GV_N];
-    static uint64_t l_ret_ns[LEC_VIAS][2], l_ret_n[LEC_VIAS][2];
+    static uint64_t l_ret_ns[LEC_VIAS][2], l_ret_n[LEC_VIAS][2], l_gc_salt;
     lt_presenta = true;
     uint64_t ret_ns[LEC_VIAS][2], ret_n[LEC_VIAS][2];
     for (int v = 0; v < LEC_VIAS; v++)
@@ -3049,9 +3055,9 @@ static void lite_detail(double frame_ms, uint64_t dt_ns, double k, uint64_t cum_
         for (int i = 0; i < GV_N; i++) sy[i] = (lt_sy_ns[i] - l_sy_ns[i]) / k, syn[i] = (lt_sy_n[i] - l_sy_n[i]) / nf;
         double other = (lt_lock[LL_GC] - l_lock[LL_GC]) / k - sum;
         LOG("[lite-gc] espera render gc_lock ms/frame (veces): sync %.2f (%.2f) anotar %.2f (%.2f) fusion %.2f (%.2f) backs %.2f (%.2f) "
-            "foto %.2f (%.2f) retirar %.2f (%.2f) otra %.2f (%.2f) | foto_lock %.2f%s\n", gs[GS_SYNC], gsn[GS_SYNC], gs[GS_ANOTAR],
+            "foto %.2f (%.2f) retirar %.2f (%.2f) otra %.2f (%.2f) | foto_lock %.2f | retiradas saltadas %.2f%s\n", gs[GS_SYNC], gsn[GS_SYNC], gs[GS_ANOTAR],
             gsn[GS_ANOTAR], gs[GS_FUSION], gsn[GS_FUSION], gs[GS_BACKS], gsn[GS_BACKS], gs[GS_FOTO], gsn[GS_FOTO],
-            gs[GS_RETIRAR], gsn[GS_RETIRAR], gs[GS_OTRA], gsn[GS_OTRA], other > 0 ? other : 0.0, tag);
+            gs[GS_RETIRAR], gsn[GS_RETIRAR], gs[GS_OTRA], gsn[GS_OTRA], other > 0 ? other : 0.0, (lt_gc_salt - l_gc_salt) / nf, tag);
         LOG("[lite-gc-sync] esperas de gres_sync ms/frame (veces): con solape %.2f (%.2f) sin solape %.2f (%.2f) sin retirada %.2f (%.2f)%s\n",
             sy[GV_SOLAPE], syn[GV_SOLAPE], sy[GV_LIBRE], syn[GV_LIBRE], sy[GV_SIN], syn[GV_SIN], tag);
         static const char *const via[LEC_VIAS] = {"?", "wait", "poll", "slot", "pace", "trans"};
@@ -3070,6 +3076,7 @@ static void lite_detail(double frame_ms, uint64_t dt_ns, double k, uint64_t cum_
     for (int i = 0; i < GV_N; i++) l_sy_ns[i] = lt_sy_ns[i], l_sy_n[i] = lt_sy_n[i];
     memcpy(l_ret_ns, ret_ns, sizeof l_ret_ns);
     memcpy(l_ret_n, ret_n, sizeof l_ret_n);
+    l_gc_salt = lt_gc_salt;
     ready = true;
     for (int i = 0; i < 3; i++) l_req[i] = lt_req[i], l_req_cpu[i] = lt_req_cpu[i];
     for (int i = 0; i < LW_N; i++) l_wait[i] = lt_wait[i];
@@ -9505,7 +9512,11 @@ static void gcopy_retire(uint64_t done) {
         if (lag < 0) lag = getenv("LARECOMP_GC_LAG") ? atoi(getenv("LARECOMP_GC_LAG")) : 0;
         lagged = lag && done > (uint64_t)lag ? done - (uint64_t)lag : lag ? 0 : done;
     }
-    gc_take(GS_RETIRAR);
+    if (!gc_skip_busy) gc_take(GS_RETIRAR);
+    else if (pthread_mutex_trylock(&gc_lock)) {  // (whoever holds it is retiring; what's left goes at the next one)
+        lt_gc_salt++;
+        return;
+    }
     uint64_t w0 = fm_on ? plat_now_ns() : 0;
     uint64_t r0 = lite ? SDL_GetTicksNS() : 0;
     bool anota = lite && ret_publish(lagged, done);
@@ -9704,6 +9715,20 @@ static bool gres_init(void) {
     LOG("[vk] global memory arena: %llu MB (what shaders store stays on the GPU), memory type %u (flags 0x%x%s)\n",
         (unsigned long long)(ga_size >> 20), inf.memoryType, (unsigned)mf, ga_noncoherent ? ": flushed and invalidated" : "");
     return true;
+}
+
+// With the arena on (and no LARECOMP_GCOPY_FALLBACK) every queued write-back reads an arena slot, never a ring chunk:
+// vk_transient may reuse chunks without having retired. The other callers of gcopy_retire always wait - what the game
+// sees depends on them.
+static bool gc_skip_ok(void) {
+    static int on = -1, fallback;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_GC_NOESPERA"), *f = getenv("LARECOMP_GCOPY_FALLBACK");
+        fallback = f && atoi(f);
+        on = e && atoi(e);
+        LOG("[gcopy] vk_transient's retirement %s\n", on && !fallback ? "doesn't wait (LARECOMP_GC_NOESPERA=1)" : "waits");
+    }
+    return on && !fallback && gres_state == 1;
 }
 
 // A copy's place in the arena's ring (~0: none - too big, or the ring went round within one submission)
