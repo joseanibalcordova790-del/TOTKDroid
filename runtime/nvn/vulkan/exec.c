@@ -159,6 +159,9 @@ enum { GS_SYNC, GS_ANOTAR, GS_FUSION, GS_BACKS, GS_FOTO, GS_RETIRAR, GS_OTRA, GS
 enum { GV_SOLAPE, GV_LIBRE, GV_SIN, GV_N };
 static __thread uint64_t lt_gs_ns[GS_N], lt_gs_n[GS_N], lt_sy_ns[GV_N], lt_sy_n[GV_N];
 static __thread bool lt_presenta;  // (the thread whose [lite] lines these are)
+// (lite) every thread's retirements: the stretches gc_lock was held, gaps, the helper's compare (LARECOMP_GC_TRAMOS)
+static _Atomic uint64_t gct_max_ns, gct_ns, gct_n, gct_cede, gct_gcm_ns;
+static __thread uint64_t lt_retl_ns[GS_N];  // (this thread's waits for retire_lock)
 // LARECOMP_GC_NOESPERA=1: vk_transient's retirement is skipped while another thread has gc_lock (gc_skip_ok)
 static __thread bool gc_skip_busy;    // (set around that one call)
 static __thread uint64_t lt_gc_salt;  // (retirements skipped)
@@ -3032,6 +3035,9 @@ static void lite_detail(double frame_ms, uint64_t dt_ns, double k, uint64_t cum_
     static uint64_t l_gs_ns[GS_N], l_gs_n[GS_N], l_sy_ns[GV_N], l_sy_n[GV_N];
     static uint64_t l_ret_ns[LEC_VIAS][2], l_ret_n[LEC_VIAS][2], l_gc_salt;
     static uint64_t l_gc_marca, l_rw_ns[LEC_VIAS + 1], l_rw_n[LEC_VIAS + 1];
+    static uint64_t l_gct_ns, l_gct_n, l_gct_cede, l_gct_gcm, l_retl_ns[GS_N];
+    uint64_t gctv_max = atomic_exchange(&gct_max_ns, 0), gctv_ns = atomic_load(&gct_ns), gctv_n = atomic_load(&gct_n),
+             gctv_cede = atomic_load(&gct_cede), gctv_gcm = atomic_load(&gct_gcm_ns);
     lt_presenta = true;
     uint64_t ret_ns[LEC_VIAS][2], ret_n[LEC_VIAS][2];
     for (int v = 0; v < LEC_VIAS; v++)
@@ -3095,6 +3101,12 @@ static void lite_detail(double frame_ms, uint64_t dt_ns, double k, uint64_t cum_
         }
         LOG("[lite-gc-llama] espera render al entrar en la retirada ms/frame (veces):%s | salidas por marca %.2f%s\n", line,
             (lt_gc_marca - l_gc_marca) / nf, tag);
+        LOG("[lite-gc-tramos] gc_lock en la retirada sin soltar (todos los hilos): max %.2f ms media %.2f ms (%.1f/frame) "
+            "cesiones %.1f/frame | comparacion gcm %.2f ms/frame | espera render retire_lock ms/frame: retirar %.2f "
+            "fusion %.2f backs %.2f otra %.2f%s\n", gctv_max / 1e6, gctv_n > l_gct_n ? (gctv_ns - l_gct_ns) / 1e6 / (gctv_n - l_gct_n) : 0.0,
+            (gctv_n - l_gct_n) / nf, (gctv_cede - l_gct_cede) / nf, (gctv_gcm - l_gct_gcm) / k,
+            (lt_retl_ns[GS_RETIRAR] - l_retl_ns[GS_RETIRAR]) / k, (lt_retl_ns[GS_FUSION] - l_retl_ns[GS_FUSION]) / k,
+            (lt_retl_ns[GS_BACKS] - l_retl_ns[GS_BACKS]) / k, (lt_retl_ns[GS_OTRA] - l_retl_ns[GS_OTRA]) / k, tag);
     }
     for (int i = 0; i < GS_N; i++) l_gs_ns[i] = lt_gs_ns[i], l_gs_n[i] = lt_gs_n[i];
     for (int i = 0; i < GV_N; i++) l_sy_ns[i] = lt_sy_ns[i], l_sy_n[i] = lt_sy_n[i];
@@ -3102,6 +3114,8 @@ static void lite_detail(double frame_ms, uint64_t dt_ns, double k, uint64_t cum_
     memcpy(l_ret_n, ret_n, sizeof l_ret_n);
     l_gc_salt = lt_gc_salt;
     l_gc_marca = lt_gc_marca;
+    l_gct_ns = gctv_ns, l_gct_n = gctv_n, l_gct_cede = gctv_cede, l_gct_gcm = gctv_gcm;
+    memcpy(l_retl_ns, lt_retl_ns, sizeof l_retl_ns);
     memcpy(l_rw_ns, lt_rw_ns, sizeof l_rw_ns);
     memcpy(l_rw_n, lt_rw_n, sizeof l_rw_n);
     ready = true;
@@ -9241,12 +9255,61 @@ static void append_resident_writeback(GcBack entry) {
     append_writeback(entry);
 }
 static pthread_mutex_t gc_lock = PTHREAD_MUTEX_INITIALIZER;
+// LARECOMP_GC_TRAMOS=<KB> (unset or 0: as before): gcopy_retire holds retire_lock all along and lets gc_lock go while
+// its helper compares and every <KB> compared or copied. Order: retire_lock before gc_lock. Under retire_lock no
+// shadow is moved (merges) or freed (gres_reclaim, gres_reset) and no queued write-back changes: in a gap others only
+// append (realloc: gc_back is read again) and upload (gres_sync, covered by wseq / bseq as before a retirement).
+static pthread_mutex_t retire_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int gc_esperan;  // (threads blocked in gc_take: a gap lasts until they have the lock)
+static uint64_t gc_tramo_t0;    // (lite; under gc_lock: when the retirement last took it)
+static uint64_t gc_tramos(void) {  // bytes; 0: off
+    static int64_t v = -1;
+    if (v < 0) {
+        const char *e = getenv("LARECOMP_GC_TRAMOS");
+        v = e && atoi(e) > 0 ? (int64_t)atoi(e) << 10 : 0;
+        LOG("[gcopy] retirement in parts: %lld KB (LARECOMP_GC_TRAMOS; 0: off)\n", (long long)(v >> 10));
+    }
+    return (uint64_t)v;
+}
+static bool gc_suelta_ok(void);
 
 // (lite) lite_lock on gc_lock, the wait counted for the place too
 static void gc_take(int site) {
     uint64_t t = lt_lock[LL_GC];
-    lite_lock(&gc_lock, LL_GC);
+    if (pthread_mutex_trylock(&gc_lock)) {
+        atomic_fetch_add(&gc_esperan, 1);
+        lite_lock(&gc_lock, LL_GC);
+        atomic_fetch_sub(&gc_esperan, 1);
+    }
     if (lt_lock[LL_GC] != t) lt_gs_ns[site] += lt_lock[LL_GC] - t, lt_gs_n[site]++;
+}
+// retire_lock, its wait counted in "candado gc" and the place, and apart
+static void retire_take(int site) {
+    uint64_t t = lt_lock[LL_GC];
+    lite_lock(&retire_lock, LL_GC);
+    uint64_t ns = lt_lock[LL_GC] - t;
+    if (ns) lt_gs_ns[site] += ns, lt_gs_n[site]++, lt_retl_ns[site] += ns;
+}
+// (under gc_lock, the retirement) the stretch it has held the lock ends
+static void gc_tramo_fin(void) {
+    if (!lite) return;
+    uint64_t ns = SDL_GetTicksNS() - gc_tramo_t0, max = atomic_load_explicit(&gct_max_ns, memory_order_relaxed);
+    atomic_fetch_add_explicit(&gct_ns, ns, memory_order_relaxed);
+    atomic_fetch_add_explicit(&gct_n, 1, memory_order_relaxed);
+    while (ns > max && !atomic_compare_exchange_weak(&gct_max_ns, &max, ns)) {}
+}
+// The retirement's gap (retire_lock held). An unlock and a lock right after can be won again by this thread before a
+// sleeping waiter wakes: yields while any waits, 500 us at most.
+static void gc_soltar(void) {
+    gc_tramo_fin();
+    pthread_mutex_unlock(&gc_lock);
+    atomic_fetch_add_explicit(&gct_cede, 1, memory_order_relaxed);
+}
+static void gc_retomar(void) {
+    if (atomic_load(&gc_esperan))
+        for (uint64_t t0 = SDL_GetTicksNS(); atomic_load(&gc_esperan) && SDL_GetTicksNS() - t0 < 500000;) sched_yield();
+    gc_take(GS_RETIRAR);
+    if (lite) gc_tramo_t0 = SDL_GetTicksNS();
 }
 // (lite) the guest ranges of the retirements, each tagged with its number
 typedef struct { uint64_t lo, hi; uint32_t gen; } RetRg;
@@ -9275,7 +9338,7 @@ static bool ret_publish(uint64_t lagged, uint64_t done) {
 }
 // gres_sync's lock: if it had to wait, did a retirement that ran meanwhile touch guest [lo, lo + len)?
 static void gc_take_sync(uint64_t lo, uint64_t len) {
-    if (!lite) { pthread_mutex_lock(&gc_lock); return; }
+    if (!lite) { gc_take(GS_SYNC); return; }
     atomic_store(&ret_keep, true);
     uint32_t g0 = atomic_load(&ret_gen);
     uint64_t t = lt_lock[LL_GC];
@@ -9432,7 +9495,9 @@ static bool resident_lookup_cache_on(void) {
 }
 
 // Comparacion de paginas de gcopy_retire repartida entre este hilo y un ayudante. El ayudante solo lee (src, shadow,
-// bseq); la escritura de vuelta sigue en un solo hilo. Todo se usa con gc_lock tomado.
+// bseq); la escritura de vuelta sigue en un solo hilo. Todo se usa dentro de gcopy_retire: con gc_lock tomado, o con
+// retire_lock si LARECOMP_GC_TRAMOS suelta gc_lock mientras se compara (gres_sync puede subir datos a la vez: una
+// palabra que la GPU cambio y la CPU no, sigue distinta del shadow).
 typedef struct { const uint8_t *src, *sh; const uint64_t *bseq; uint64_t seq; uint32_t first, n; } GcmJob;
 static GcmJob *gcm_job;
 static int gcm_njob, gcm_job_cap;
@@ -9487,7 +9552,7 @@ static void *gcm_thread(void *arg) {
 }
 
 // Marca en gcm_clean las paginas sin cambios de lo que toca retirar. 0: poco trabajo o sin hilo (se compara como antes)
-static int gcm_plan(uint64_t lagged) {
+static int gcm_plan(uint64_t lagged, bool suelta) {
     gcm_njob = 0;
     gcm_npage = 0;
     for (int i = 0; i < gc_nback; i++) {
@@ -9516,6 +9581,8 @@ static int gcm_plan(uint64_t lagged) {
     }
     if (gcm_state < 0) return 0;
     for (int j = 0; j < gcm_njob; j++) ga_invalidate(gcm_job[j].src, (uint64_t)gcm_job[j].n * 4096);
+    if (suelta) gc_soltar();  // (the jobs have their own copy of what they read from gc_back)
+    uint64_t c0 = lite ? SDL_GetTicksNS() : 0;
     pthread_mutex_lock(&gcm_m);
     atomic_store(&gcm_next, 0);
     gcm_open = 1;
@@ -9528,7 +9595,12 @@ static int gcm_plan(uint64_t lagged) {
     gcm_open = 0;
     while (gcm_busy) pthread_cond_wait(&gcm_end, &gcm_m);
     pthread_mutex_unlock(&gcm_m);
-    if (lite) lt_gcm += SDL_GetTicksNS() - g0;
+    if (lite) {
+        uint64_t now = SDL_GetTicksNS();
+        lt_gcm += now - g0;
+        atomic_fetch_add_explicit(&gct_gcm_ns, now - c0, memory_order_relaxed);
+    }
+    if (suelta) gc_retomar();
     return 1;
 }
 
@@ -9544,22 +9616,27 @@ static void gcopy_retire(uint64_t done) {
         lt_gc_marca++;
         return;
     }
+    bool partes = gc_tramos() > 0;
     if (!gc_skip_busy) {
         uint64_t t = lt_lock[LL_GC];
+        if (partes) retire_take(GS_RETIRAR);
         gc_take(GS_RETIRAR);
         if (lt_lock[LL_GC] != t) {
             int c = gc_from_sub ? LEC_VIAS : lec_via;
             lt_rw_ns[c] += lt_lock[LL_GC] - t, lt_rw_n[c]++;
         }
-    } else if (pthread_mutex_trylock(&gc_lock)) {  // (whoever holds it is retiring; what's left goes at the next one)
+    } else if (pthread_mutex_trylock(partes ? &retire_lock : &gc_lock)) {  // (whoever holds it is retiring; what's left goes at the next one)
         lt_gc_salt++;
         return;
-    }
+    } else if (partes) gc_take(GS_RETIRAR);
+    uint64_t paso = partes && gc_suelta_ok() ? gc_tramos() : 0, hecho = 0;
+    if (lite) gc_tramo_t0 = SDL_GetTicksNS();
     uint64_t w0 = fm_on ? plat_now_ns() : 0;
     uint64_t r0 = lite ? SDL_GetTicksNS() : 0;
     bool anota = lite && ret_publish(lagged, done);
     if (lec_on) lec_snap(0);
-    int mt = gcm_plan(lagged);
+    int n0 = gc_nback;  // (gcm_clean covers these; entries appended in a gap are newer than done)
+    int mt = gcm_plan(lagged, paso != 0);
     uint32_t pg = 0;  // (primera pagina de esta entrada en gcm_clean)
     int k = 0;
     for (int i = 0; i < gc_nback; i++) {
@@ -9580,15 +9657,22 @@ static void gcopy_retire(uint64_t done) {
             ga_invalidate(src, gc_back[i].len);
             if (fm_on) fm_scan += gc_back[i].len;
             for (uint64_t b = 0; b < gc_back[i].len; b += 256) {
+                if (paso && hecho >= paso) { gc_soltar(); gc_retomar(); hecho = 0; }  // (between blocks only)
                 // Most of a light or instance buffer is unchanged. Skip clean pages in one compare.
                 if (!(b & 4095) && gc_back[i].len - b >= 4096) {
-                    if (mt ? gcm_clean[pg + b / 4096]
-                           : gcm_page_clean(src + b, sh + b, gc_back[i].bseq + b / 256, gc_back[i].seq)) {
+                    bool limpia;
+                    if (mt && i < n0) limpia = gcm_clean[pg + b / 4096];
+                    else {
+                        limpia = gcm_page_clean(src + b, sh + b, gc_back[i].bseq + b / 256, gc_back[i].seq);
+                        hecho += 4096;
+                    }
+                    if (limpia) {
                         b += 4096 - 256;
                         continue;
                     }
                 }
                 uint64_t n = gc_back[i].len - b < 256 ? gc_back[i].len - b : 256;
+                hecho += n;
                 // (a block the CPU's newer data was uploaded into after this submission: the shadow is that data
                 // already while the slot may not have it yet - comparing them took the slot's older bytes for the
                 // GPU's and wrote them over the CPU's: the game's allocator lists looped, the game hung)
@@ -9626,7 +9710,9 @@ static void gcopy_retire(uint64_t done) {
             atomic_fetch_add(&ret_gen, 1);
         }
     }
+    gc_tramo_fin();
     pthread_mutex_unlock(&gc_lock);
+    if (partes) pthread_mutex_unlock(&retire_lock);
 }
 
 
@@ -9782,6 +9868,13 @@ static bool gc_marca_ok(void) {
         LOG("[gcopy] retirement mark %s\n", on && !fallback ? "on (LARECOMP_GC_MARCA=1)" : "off");
     }
     return on && !fallback && gres_state == 1;
+}
+
+// Gaps only where the mark is safe too: no plain write-backs, and LOG_LECTOR off (it compares around a retirement)
+static bool gc_suelta_ok(void) {
+    static int fallback = -1;
+    if (fallback < 0) fallback = getenv("LARECOMP_GCOPY_FALLBACK") && atoi(getenv("LARECOMP_GCOPY_FALLBACK"));
+    return gc_tramos() && !fallback && !lec_on && gres_state == 1;
 }
 
 // A copy's place in the arena's ring (~0: none - too big, or the ring went round within one submission)
@@ -9940,15 +10033,19 @@ static bool ga_backs_into(uint64_t off, uint64_t len) {  // (a write-back still 
     return any;
 }
 static void gres_reclaim(void) {
+    bool tomado = false;  // (retire_lock: no shadow freed under a retirement in a gap)
     gres_gen++;
     uint64_t done = vk_completed_seq();
     for (int i = 0; i < ga_nres; i++) {
         GaRes *e = &ga_res[i];
-        if (e->live || !e->shadow || e->dead_seq > done || ga_backs_into(e->off, e->hi - e->lo)) continue;
+        if (e->live || !e->shadow || e->dead_seq > done) continue;
+        if (!tomado && gc_tramos()) retire_take(GS_BACKS), tomado = true;
+        if (ga_backs_into(e->off, e->hi - e->lo)) continue;
         free(e->shadow), free(e->bseq), free(e->wseq);
         e->shadow = NULL, e->bseq = NULL, e->wseq = NULL;  // (its index free: gres_get)
     }
     while (ga_nres && !ga_res[ga_nres - 1].live && !ga_res[ga_nres - 1].shadow) ga_nres--;
+    if (tomado) pthread_mutex_unlock(&retire_lock);
 }
 
 // Space for len bytes in the resident part: the top if it fits there, else the lowest gap between the slots in use
@@ -10043,6 +10140,8 @@ static GaRes *gres_get_(uint64_t lo, uint64_t hi, bool create, bool fresh) {
             n->stored |= e->stored;
             // (the write-backs still to land move to the new slot's shadow: on the old one, landing left the new slot's
             // range looking written by the CPU, and the next gres_sync put those bytes over newer stores)
+            bool partes = gc_tramos() > 0;
+            if (partes) retire_take(GS_FUSION);  // (a retirement in a gap keeps pointers into the old shadow)
             gc_take(GS_FUSION);
             uint64_t el = e->hi - e->lo, at_n = e->lo - ulo;
             memcpy(shadow + at_n, e->shadow, el);
@@ -10056,6 +10155,7 @@ static GaRes *gres_get_(uint64_t lo, uint64_t hi, bool create, bool fresh) {
                 gc_back[q].wseq = wseq + (at_n + d) / 4;
             }
             pthread_mutex_unlock(&gc_lock);
+            if (partes) pthread_mutex_unlock(&retire_lock);
             e->live = false, e->dead_seq = vk_pending_seq();  // (its space and index back once that's done: gres_reclaim)
         }
         vk_full_barrier(cb);
@@ -10485,6 +10585,8 @@ static VkDescriptorBufferInfo gmiss_info(void) {
 static void gres_reset(void) {
     gres_gen++;
     foto_reset();
+    bool partes = gc_tramos() > 0;
+    if (partes) retire_take(GS_OTRA);
     gc_take(GS_OTRA);
     for (int i = 0; i < gc_nback; i++) free(gc_back[i].pre);
     free(gc_back);
@@ -10492,6 +10594,7 @@ static void gres_reset(void) {
     gc_back_capacity = 0;
     gc_nback = 0;  // (their shadow / bseq pointers and guest addresses belong to the boot being torn down)
     pthread_mutex_unlock(&gc_lock);
+    if (partes) pthread_mutex_unlock(&retire_lock);
     for (int i = 0; i < ga_nres; i++) { free(ga_res[i].shadow); free(ga_res[i].bseq); free(ga_res[i].wseq); }
     memset(ga_res, 0, sizeof ga_res);
     ga_nres = 0;
