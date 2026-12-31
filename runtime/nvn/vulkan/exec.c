@@ -163,6 +163,13 @@ static __thread bool lt_presenta;  // (the thread whose [lite] lines these are)
 static __thread bool gc_skip_busy;    // (set around that one call)
 static __thread uint64_t lt_gc_salt;  // (retirements skipped)
 static bool gc_skip_ok(void);
+// LARECOMP_GC_MARCA=1: every queued write-back's submission is newer than gc_hecho, so a retirement up to it or
+// below has nothing to do and returns without gc_lock (gc_marca_ok)
+static _Atomic uint64_t gc_hecho;       // (moved under gc_lock, once the copies are in guest memory)
+static __thread uint64_t lt_gc_marca;   // (retirements that returned there)
+static __thread bool gc_from_sub;       // (measurement: called from sub(), a ring slot reused)
+static __thread uint64_t lt_rw_ns[LEC_VIAS + 1], lt_rw_n[LEC_VIAS + 1];  // gcopy_retire's lock waits by caller; last: sub()
+static bool gc_marca_ok(void);
 static _Atomic uint64_t lite_ret_ns[LEC_VIAS][2], lite_ret_n[LEC_VIAS][2];  // [who][0: that thread, 1: any other]
 static void lec_use(uint64_t addr, uint64_t size, int kind);
 static void lec_snap(int who);
@@ -1288,11 +1295,17 @@ static Sub *sub(void) {
     Sub *s = &subs[cur_sub];
     if (s->seq != submit_seq + 1) {  // slot reused: its previous submission must be done
         wait_why = "ring slot";
+#ifdef __ANDROID__
+        gc_from_sub = true;
+#endif
         vk_wait_seq(s->seq);
 #ifdef __ANDROID__
         lec_via = LEC_V_SLOT;
 #endif
         cq_resolve_done(s->seq);
+#ifdef __ANDROID__
+        gc_from_sub = false;
+#endif
         if (lite && s->seq) lite_subs++;  // (the slot had a submission; lite_gpu_slot counts the measured ones)
         if (s->ts) {  // (profiling) GPU time of that submission
             uint64_t t[2];
@@ -3018,6 +3031,7 @@ static void lite_detail(double frame_ms, uint64_t dt_ns, double k, uint64_t cum_
     static bool ready;
     static uint64_t l_gs_ns[GS_N], l_gs_n[GS_N], l_sy_ns[GV_N], l_sy_n[GV_N];
     static uint64_t l_ret_ns[LEC_VIAS][2], l_ret_n[LEC_VIAS][2], l_gc_salt;
+    static uint64_t l_gc_marca, l_rw_ns[LEC_VIAS + 1], l_rw_n[LEC_VIAS + 1];
     lt_presenta = true;
     uint64_t ret_ns[LEC_VIAS][2], ret_n[LEC_VIAS][2];
     for (int v = 0; v < LEC_VIAS; v++)
@@ -3071,12 +3085,25 @@ static void lite_detail(double frame_ms, uint64_t dt_ns, double k, uint64_t cum_
                 (ret_ns[v][1] - l_ret_ns[v][1]) / k, (ret_n[v][1] - l_ret_n[v][1]) / nf);
         }
         LOG("[lite-gc-retira] ms/frame (veces), render / otros:%s%s\n", line, tag);
+        static const char *const from[LEC_VIAS + 1] = {"?", "wait", "poll", "slot", "pace", "trans", "sub"};
+        o = 0;
+        line[0] = 0;
+        for (int v = 0; v <= LEC_VIAS && o < sizeof line - 80; v++) {
+            if (v == LEC_V_NONE) continue;
+            o += (size_t)snprintf(line + o, sizeof line - o, " %s %.2f (%.2f)", from[v], (lt_rw_ns[v] - l_rw_ns[v]) / k,
+                                  (lt_rw_n[v] - l_rw_n[v]) / nf);
+        }
+        LOG("[lite-gc-llama] espera render al entrar en la retirada ms/frame (veces):%s | salidas por marca %.2f%s\n", line,
+            (lt_gc_marca - l_gc_marca) / nf, tag);
     }
     for (int i = 0; i < GS_N; i++) l_gs_ns[i] = lt_gs_ns[i], l_gs_n[i] = lt_gs_n[i];
     for (int i = 0; i < GV_N; i++) l_sy_ns[i] = lt_sy_ns[i], l_sy_n[i] = lt_sy_n[i];
     memcpy(l_ret_ns, ret_ns, sizeof l_ret_ns);
     memcpy(l_ret_n, ret_n, sizeof l_ret_n);
     l_gc_salt = lt_gc_salt;
+    l_gc_marca = lt_gc_marca;
+    memcpy(l_rw_ns, lt_rw_ns, sizeof l_rw_ns);
+    memcpy(l_rw_n, lt_rw_n, sizeof l_rw_n);
     ready = true;
     for (int i = 0; i < 3; i++) l_req[i] = lt_req[i], l_req_cpu[i] = lt_req_cpu[i];
     for (int i = 0; i < LW_N; i++) l_wait[i] = lt_wait[i];
@@ -9512,8 +9539,19 @@ static void gcopy_retire(uint64_t done) {
         if (lag < 0) lag = getenv("LARECOMP_GC_LAG") ? atoi(getenv("LARECOMP_GC_LAG")) : 0;
         lagged = lag && done > (uint64_t)lag ? done - (uint64_t)lag : lag ? 0 : done;
     }
-    if (!gc_skip_busy) gc_take(GS_RETIRAR);
-    else if (pthread_mutex_trylock(&gc_lock)) {  // (whoever holds it is retiring; what's left goes at the next one)
+    // (acquire: whoever moved the mark had copied first)
+    if (gc_marca_ok() && done <= atomic_load_explicit(&gc_hecho, memory_order_acquire)) {
+        lt_gc_marca++;
+        return;
+    }
+    if (!gc_skip_busy) {
+        uint64_t t = lt_lock[LL_GC];
+        gc_take(GS_RETIRAR);
+        if (lt_lock[LL_GC] != t) {
+            int c = gc_from_sub ? LEC_VIAS : lec_via;
+            lt_rw_ns[c] += lt_lock[LL_GC] - t, lt_rw_n[c]++;
+        }
+    } else if (pthread_mutex_trylock(&gc_lock)) {  // (whoever holds it is retiring; what's left goes at the next one)
         lt_gc_salt++;
         return;
     }
@@ -9574,6 +9612,8 @@ static void gcopy_retire(uint64_t done) {
         } else gc_back[k++] = gc_back[i];
     }
     gc_nback = k;
+    if (lagged > atomic_load_explicit(&gc_hecho, memory_order_relaxed))
+        atomic_store_explicit(&gc_hecho, lagged, memory_order_release);
     if (lec_on) lec_diff(0);
     if (fm_on) fm_gcw += plat_now_ns() - w0;
     if (lite) {
@@ -9727,6 +9767,19 @@ static bool gc_skip_ok(void) {
         fallback = f && atoi(f);
         on = e && atoi(e);
         LOG("[gcopy] vk_transient's retirement %s\n", on && !fallback ? "doesn't wait (LARECOMP_GC_NOESPERA=1)" : "waits");
+    }
+    return on && !fallback && gres_state == 1;
+}
+
+// The mark, only where no queued copy reads a ring chunk (as gc_skip_ok): there a write-back's seq is read under
+// gc_lock as it is queued, so it is newer than any submission a retirement has been given.
+static bool gc_marca_ok(void) {
+    static int on = -1, fallback;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_GC_MARCA"), *f = getenv("LARECOMP_GCOPY_FALLBACK");
+        fallback = f && atoi(f);
+        on = e && atoi(e);
+        LOG("[gcopy] retirement mark %s\n", on && !fallback ? "on (LARECOMP_GC_MARCA=1)" : "off");
     }
     return on && !fallback && gres_state == 1;
 }
