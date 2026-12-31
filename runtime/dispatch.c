@@ -2,13 +2,10 @@
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#ifdef __linux__
-#include <sys/prctl.h>
-#include <sys/syscall.h>
-#endif
 #ifndef _WIN32
 #include <dlfcn.h>
 #endif
@@ -416,20 +413,43 @@ void watch_arm(void) {
 // Read watch over a whole range (rt_range_watch: e.g. a texture the GPU renders into, LARECOMP_WATCH_READ_TEX in
 // nvn/objects.c): its pages are closed, each access is attributed once per function, the faulting page reopens and a
 // thread closes the range again every 50 ms.
+// Safe with the game running (13/12: the co-op watch crashed TOTK at main+0x1337f8 twice, 0.2 s after its first hit):
+// - the OS's own writes into a closed page fail with EFAULT instead of faulting (a file read into the game's memory came
+//   back short, and the game went on with the old bytes): plat_write_prepare opens the watched pages under it first
+//   (rt_range_watch_open) and the thread leaves them open for 500 ms;
+// - the signal handler only records the access (its registers come from the signal's context, per call, not a global
+//   another thread's fault overwrites); this thread logs it, outside the handler;
+// - a reopened page counts as written for write tracking (plat_write_mark), as wt_fault would have counted it;
+// - rt_range_watch_once: the watch stops at the game's first write into the exact range.
 #define RW_MAX 16
 static uint64_t rw_lo[RW_MAX], rw_hi[RW_MAX], rw_exact_lo[RW_MAX], rw_exact_hi[RW_MAX];
+static _Atomic uint64_t rw_hold_until[RW_MAX];  // (plat_now_ns: left open for the OS until then)
 static int rw_n;
-static volatile int rw_armed;
-static uint64_t rw_pg = PLAT_PAGE;  // (the device's real page: what one fault reopens)
-// LARECOMP_WATCH_READ_ADDR's marks: the renderer says why it is on guest memory, so the log tells its reads from the game's
-static __thread const char *rw_site;
-const char *rt_watch_site(const char *tag) {
-    if (!rw_n) return NULL;
-    const char *prev = rw_site;
-    rw_site = tag;
-    return prev;
+static volatile int rw_armed, rw_once, rw_stop;
+static _Atomic uint64_t rw_os_opens;
+typedef struct { volatile int ready; int r, wnr, regs_ok, hit; uint64_t off, pc, tid, regs[32]; } RwEvent;
+static RwEvent rw_ev[96];
+static _Atomic int rw_ev_n;
+static void range_watch_drain(void) {
+    static int done;
+    int n = atomic_load(&rw_ev_n);
+    if (n > (int)(sizeof rw_ev / sizeof rw_ev[0])) n = (int)(sizeof rw_ev / sizeof rw_ev[0]);
+    for (; done < n && rw_ev[done].ready; done++) {
+        RwEvent *e = &rw_ev[done];
+        const char *nm = host_sym(e->pc, NULL);
+        char gname[24];
+        bool guest = e->pc >= GUEST_LO && e->pc < GUEST_HI;
+        if (guest) snprintf(gname, sizeof gname, "main+%llx", (unsigned long long)(e->pc - MAIN_BASE)), nm = gname;
+        LOG("[rwatch] range %d +%#llx %s by %s (pc %llx) thread t%llu hit %d\n", e->r, (unsigned long long)e->off,
+            e->wnr == 1 ? "write" : e->wnr == 0 ? "read" : "access", nm ? nm : "?", (unsigned long long)e->pc,
+            (unsigned long long)e->tid, e->hit);
+        if (!e->regs_ok) continue;
+        if (guest) LOG("[rwatch]   lr main+%llx\n", (unsigned long long)(e->regs[30] - MAIN_BASE));
+        for (int i = 0; i < 32; i += 4)
+            LOG("[rwatch]   x%-2d %016llx x%-2d %016llx x%-2d %016llx x%-2d %016llx\n", i, (unsigned long long)e->regs[i], i + 1,
+                (unsigned long long)e->regs[i + 1], i + 2, (unsigned long long)e->regs[i + 2], i + 3, (unsigned long long)e->regs[i + 3]);
+    }
 }
-bool rt_watch_active(void) { return rw_n > 0; }
 static void *range_watch_thread(void *a) {
 #ifdef __ANDROID__
     plat_thread_unpin();
@@ -437,124 +457,105 @@ static void *range_watch_thread(void *a) {
     (void)a;  // (armed late: the loader fills it through the kernel too, which would just fail - LARECOMP_WATCH_READ_DELAY s)
     const char *d = getenv("LARECOMP_WATCH_READ_DELAY");
     sleep(d ? atoi(d) : 60);
-    LOG("[rwatch] armed (%d ranges)\n", rw_n);
+    LOG("[rwatch] armed (%d ranges%s)\n", rw_n, rw_once ? ", until the first write" : "");
     rw_armed = 1;
     const char *pe = getenv("LARECOMP_WATCH_READ_PERIOD_US");  // (a busy page reopens at once: re-close it more often)
     long period = pe ? atol(pe) : 50000;
-    for (;;) {
-        for (int i = 0; i < rw_n; i++) plat_protect(rw_lo[i], rw_hi[i] - rw_lo[i], PLAT_PROT_NONE);
+    // LARECOMP_WATCH_WRITES_ONLY=1: the pages stay readable, only writes fault - a function that reads the watched bytes
+    // before writing them (or touches its object's other fields) no longer reopens the page before its write.
+    int closed = getenv("LARECOMP_WATCH_WRITES_ONLY") && atoi(getenv("LARECOMP_WATCH_WRITES_ONLY")) > 0 ? PLAT_PROT_READ : PLAT_PROT_NONE;
+    if (closed == PLAT_PROT_READ) LOG("[rwatch] writes only\n");
+    uint64_t told_os = 0;
+    while (!rw_stop) {
+        uint64_t now = plat_now_ns();
+        for (int i = 0; i < rw_n; i++)
+            if (atomic_load(&rw_hold_until[i]) <= now) plat_protect(rw_lo[i], rw_hi[i] - rw_lo[i], closed);
         if (period > 0) usleep((useconds_t)period); else sched_yield();
+        range_watch_drain();
+        uint64_t os = atomic_load(&rw_os_opens);
+        if (os != told_os && (os & (os - 1)) == 0) LOG("[rwatch] opened for the OS's writes %llu times\n", (unsigned long long)os);
+        told_os = os;
     }
+    for (int i = 0; i < rw_n; i++) {
+        plat_protect(rw_lo[i], rw_hi[i] - rw_lo[i], PLAT_PROT_RW);
+        plat_write_mark(rw_lo[i], rw_hi[i] - rw_lo[i]);
+    }
+    usleep(100000);
+    range_watch_drain();
+    LOG("[rwatch] stopped after the game's first write (rt_range_watch_once)\n");
     return NULL;
+}
+// The OS is about to write [addr, addr + size) of the game's memory (plat_write_prepare): its watched pages open.
+void rt_range_watch_open(uint64_t addr, uint64_t size) {
+    if (!rw_armed) return;
+    for (int i = 0; i < rw_n; i++) {
+        if (addr >= rw_hi[i] || addr + size <= rw_lo[i]) continue;
+        atomic_store(&rw_hold_until[i], plat_now_ns() + 500000000ull);
+        plat_protect(rw_lo[i], rw_hi[i] - rw_lo[i], PLAT_PROT_RW);
+        atomic_fetch_add(&rw_os_opens, 1);
+    }
+}
+void rt_range_watch(uint64_t lo, uint64_t hi);
+void rt_range_watch_once(uint64_t lo, uint64_t hi) {
+    rw_once = 1;
+    rt_range_watch(lo, hi);
 }
 void rt_range_watch(uint64_t lo, uint64_t hi) {
     uint64_t elo = lo, ehi = hi;
-#ifndef _WIN32
-    rw_pg = (uint64_t)sysconf(_SC_PAGESIZE);
-#endif
-    lo &= ~(rw_pg - 1), hi = (hi + rw_pg - 1) & ~(rw_pg - 1);
+    lo &= ~(uint64_t)(PLAT_PAGE - 1), hi = (hi + PLAT_PAGE - 1) & ~(uint64_t)(PLAT_PAGE - 1);
     for (int i = 0; i < rw_n; i++)
-        if (rw_lo[i] == lo) {
-            if (rw_exact_lo[i] != elo || rw_exact_hi[i] != ehi)
-                LOG("[rwatch] range %llx..%llx ignored: same page as range %d (give one range covering both)\n",
-                    (unsigned long long)elo, (unsigned long long)ehi, i);
-            return;
-        }
+        if (rw_lo[i] == lo) return;
     if (rw_n == RW_MAX || rw_armed) return;  // (a range added after arming: its pages may be the loader's right now)
     rw_lo[rw_n] = lo, rw_hi[rw_n] = hi, rw_exact_lo[rw_n] = elo, rw_exact_hi[rw_n] = ehi;
-    LOG("[rwatch] range %d: %llx..%llx (pages %llx..%llx)\n", rw_n, (unsigned long long)elo, (unsigned long long)ehi,
-        (unsigned long long)lo, (unsigned long long)hi);
+    LOG("[rwatch] range %d: %llx..%llx\n", rw_n, (unsigned long long)lo, (unsigned long long)hi);
     if (rw_n++ == 0) {
         pthread_t t;
         pthread_create(&t, NULL, range_watch_thread, NULL);
     }
 }
-int g_fault_wnr = -1;  // (set by the platform's handler when it knows: 1 a write, 0 a read)
-// One entry per accessor: who (pc, lr, lr2, thread, mark), how (read / write) and, inside the range, the exact address.
-// Its line is logged at its 1st, 2nd, 4th, 8th... access. Outside the range but on its pages ("fuera"): a bulk copy that
-// starts before the range faults there, reopens the page and reads the range unseen - so those are logged too, apart.
-#define RW_IN 384
-#define RW_OUT 256
-typedef struct { uint64_t fa, pc, lr, lr2, hits; const char *site; int tid, r, w; } RwSeen;
-static RwSeen rw_in[RW_IN], rw_out[RW_OUT];
-static int rw_nin, rw_nout;
-static uint64_t rw_over;
-static char rw_busy;
-
-static void rw_where(uint64_t pc, char *b, size_t n) {
-    if (!pc) { snprintf(b, n, "-"); return; }
-    if (pc >= GUEST_LO && pc < GUEST_HI) { snprintf(b, n, "juego:%llx", (unsigned long long)pc); return; }
-    const char *s = host_sym(pc, NULL), *lib = "?";
-    uint64_t off = pc;
-#ifndef _WIN32
-    Dl_info di;
-    if (dladdr((void *)(uintptr_t)pc, &di) && di.dli_fname) {
-        const char *sl = strrchr(di.dli_fname, '/');
-        lib = sl ? sl + 1 : di.dli_fname;
-        off = pc - (uint64_t)(uintptr_t)di.dli_fbase;
-    }
-#endif
-    snprintf(b, n, "%s+0x%llx(%.40s)", lib, (unsigned long long)off, s ? s : "?");
+int g_fault_wnr = -1;  // (set by the platform's handler when it knows: 1 a write, 0 a read - for the crash report)
+static void range_watch_reopen(uint64_t fa) {
+    uint64_t pg = fa & ~(uint64_t)(PLAT_PAGE - 1);
+    plat_protect(pg, PLAT_PAGE, PLAT_PROT_RW);
+    plat_write_mark(pg, PLAT_PAGE);  // (open for writing now: counts as written for write tracking)
 }
-
-static bool range_watch_fault(uint64_t fa, uint64_t pc, uint64_t lr, uint64_t lr2) {
+// In the signal handler: record, reopen, nothing else (range_watch_drain logs it from the watch's thread).
+static bool range_watch_fault(uint64_t fa, uint64_t pc, int wnr, const uint64_t *regs) {
     int r = -1;
     for (int i = 0; i < rw_n; i++)
         if (fa >= rw_lo[i] && fa < rw_hi[i]) { r = i; break; }
     if (r < 0) return false;
-    bool in = fa >= rw_exact_lo[r] && fa < rw_exact_hi[r];
-    int w = g_fault_wnr == 1 ? 1 : g_fault_wnr == 0 ? 0 : 2, tid = 0;
-    char name[17] = "?";
-#ifdef __linux__
-    tid = (int)syscall(SYS_gettid);
-    prctl(PR_GET_NAME, name, 0, 0, 0);
-#endif
-    const char *site = rw_site;
-    RwSeen *tab = in ? rw_in : rw_out, *e = NULL;
-    int *n = in ? &rw_nin : &rw_nout, cap = in ? RW_IN : RW_OUT;
-    uint64_t hits = 0, over = 0;
-    while (__atomic_test_and_set(&rw_busy, __ATOMIC_ACQUIRE)) sched_yield();
-    for (int i = 0; i < *n && !e; i++) {
-        RwSeen *c = &tab[i];
-        if (c->pc == pc && c->lr == lr && c->lr2 == lr2 && c->tid == tid && c->w == w && c->r == r && c->site == site &&
-            (!in || c->fa == fa)) e = c;
+    if (rw_stop || fa < rw_exact_lo[r] || fa >= rw_exact_hi[r]) {  // (a neighbour on the same page: just reopen it)
+        range_watch_reopen(fa);
+        return true;
     }
-    if (!e && *n < cap) {
-        e = &tab[(*n)++];
-        *e = (RwSeen){.fa = fa, .pc = pc, .lr = lr, .lr2 = lr2, .site = site, .tid = tid, .r = r, .w = w};
-    }
-    if (e) hits = ++e->hits;
-    else over = ++rw_over;
-    __atomic_clear(&rw_busy, __ATOMIC_RELEASE);
-    if (hits && !(hits & (hits - 1))) {
-        char a[96], b[96], c[96];
-        rw_where(pc, a, sizeof a);
-        rw_where(lr ? lr - 4 : 0, b, sizeof b);  // (the call, not the return address)
-        rw_where(lr2 ? lr2 - 4 : 0, c, sizeof c);
-        KThread *kt = kernel_current_thread();
-        LOG("[rwatch] r%d %s 0x%llx (%+lld) %s marca=%s hilo %s/%d t%llu pc %s lr %s lr2 %s veces %llu\n", r,
-            in ? "DENTRO" : "fuera", (unsigned long long)fa, (long long)(fa - rw_exact_lo[r]),
-            w == 1 ? "write" : w == 0 ? "read" : "access", site ? site : "-", name, tid,
-            (unsigned long long)(kt ? kt->id : 0), a, b, c, (unsigned long long)hits);
-        if (hits == 1 && in && getenv("LARECOMP_WATCH_REGS")) {  // (the guest registers at that access: x0-x30)
-            Cpu *gc = kernel_current_cpu();
-            for (int i = 0; gc && i < 31; i += 4)
-                LOG("[rwatch]   x%-2d %016llx x%-2d %016llx x%-2d %016llx x%-2d %016llx\n", i, (unsigned long long)gc->x[i], i + 1,
-                    (unsigned long long)gc->x[i + 1], i + 2, (unsigned long long)gc->x[i + 2], i + 3,
-                    (unsigned long long)(i + 3 < 31 ? gc->x[i + 3] : 0));
+    static uint64_t seen[128];  // (pc, range and kind: each once)
+    static _Atomic int nseen, nhits;
+    int hit = atomic_fetch_add(&nhits, 1) + 1;
+    uint64_t key = pc ^ ((uint64_t)r << 56) ^ ((uint64_t)(wnr + 1) << 62);
+    bool found = false;
+    int ns = atomic_load(&nseen);
+    for (int i = 0; i < ns && i < 128; i++) found |= seen[i] == key;
+    if (!found) {
+        int k = atomic_fetch_add(&nseen, 1);
+        if (k < 128) seen[k] = key;
+        int s = atomic_fetch_add(&rw_ev_n, 1);
+        if (k < 128 && s < (int)(sizeof rw_ev / sizeof rw_ev[0])) {
+            RwEvent *e = &rw_ev[s];
+            KThread *kt = kernel_current_thread();
+            e->r = r, e->wnr = wnr, e->hit = hit, e->off = fa - rw_exact_lo[r], e->pc = pc, e->tid = kt ? kt->id : 0;
+            e->regs_ok = regs != NULL;
+            if (regs) memcpy(e->regs, regs, sizeof e->regs);
+            __atomic_store_n(&e->ready, 1, __ATOMIC_RELEASE);
         }
     }
-    if (over && !(over & (over - 1))) LOG("[rwatch] table full: %llu accesses not listed\n", (unsigned long long)over);
-    uint64_t page = fa & ~(rw_pg - 1);
-#ifdef __ANDROID__
-    plat_write_prepare(page, rw_pg);  // (write tracking counts it as written: opening it here hides no write from it)
-#endif
-    plat_protect(page, rw_pg, PLAT_PROT_RW);
+    if (rw_once && wnr == 1 && pc >= GUEST_LO && pc < GUEST_HI) rw_stop = 1;  // (the game's first write: enough)
+    range_watch_reopen(fa);
     return true;
 }
 
-bool rt_fault_watch(uint64_t fa, uint64_t pc, uint64_t lr, uint64_t lr2) {
-    if (range_watch_fault(fa, pc, lr, lr2)) return true;
+bool rt_fault_watch(uint64_t fa, uint64_t pc, int wnr, const uint64_t *regs) {
+    if (range_watch_fault(fa, pc, wnr, regs)) return true;
     if (!watch_page || fa < watch_page || fa >= watch_page + PLAT_PAGE) return false;
     if (fa >= g_watch_lo && fa < g_watch_hi) {
         static char seen[64][48];

@@ -34,6 +34,14 @@ static SDL_Gamepad *pads[MAX_PADS], *pad;
 static int npads;
 static _Atomic int64_t sampling;
 
+// Switch buttons pressed since the game last read the controller. It reads them once a frame, and the state is what is
+// held at that moment: a press and release between two reads was never seen (#251: at 7-10 fps, any tap shorter than
+// 100-140 ms). A new press stays in what the game reads for a whole frame (fill_state). LARECOMP_TAP_HOLD=0: as before.
+static _Atomic uint64_t tap_new, tap_at;  // tap_at: when (SDL_GetTicks)
+void input_note_pressed(uint64_t b) {     // (and from runtime/ui/touch_controls.mm: the on-screen controls)
+    if (b) tap_at = SDL_GetTicks(), tap_new |= b;
+}
+
 // Host keys / buttons held by a test script (LARECOMP_HOST_INPUT, input_frame): they go through the bindings
 static uint8_t test_keys[SDL_SCANCODE_COUNT];
 static _Atomic uint32_t test_pad;
@@ -47,6 +55,7 @@ static void recompute_keyboard(void) {
     uint64_t b = 0;
     for (int i = 0; i < BIND_PAD_COUNT; i++)
         if (held_key(g_bind_key[i])) b |= 1ull << i;
+    input_note_pressed(b & ~key_buttons);
     key_buttons = b;
     key_lx = (held_key(g_bind_key[BIND_LS_RIGHT]) - held_key(g_bind_key[BIND_LS_LEFT])) * 32767;
     key_ly = (held_key(g_bind_key[BIND_LS_UP]) - held_key(g_bind_key[BIND_LS_DOWN])) * 32767;
@@ -55,7 +64,14 @@ static void recompute_keyboard(void) {
 }
 
 // Controller buttons (and the triggers as buttons) -> Switch buttons through g_bind_pad; the sticks stay the sticks.
-static void recompute_pad(void) {
+// pressed: host buttons an event says went down (their state may already be up again when the event is read).
+static uint64_t pad_bound(uint32_t host) {
+    uint64_t b = 0;
+    for (int i = 0; i < BIND_PAD_COUNT; i++)
+        if (g_bind_pad[i] >= 0 && g_bind_pad[i] < PADB_HOST_COUNT && (host >> g_bind_pad[i] & 1)) b |= 1ull << i;
+    return b;
+}
+static void recompute_pad(uint32_t pressed) {
     uint32_t host = test_pad;
     for (int p = 0; p < npads && !host_test; p++) {
         for (int i = 0; i < SDL_GAMEPAD_BUTTON_COUNT; i++)
@@ -63,9 +79,7 @@ static void recompute_pad(void) {
         if (SDL_GetGamepadAxis(pads[p], SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16000) host |= 1u << PADB_LTRIGGER;
         if (SDL_GetGamepadAxis(pads[p], SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16000) host |= 1u << PADB_RTRIGGER;
     }
-    uint64_t b = 0;
-    for (int i = 0; i < BIND_PAD_COUNT; i++)
-        if (g_bind_pad[i] >= 0 && g_bind_pad[i] < PADB_HOST_COUNT && (host >> g_bind_pad[i] & 1)) b |= 1ull << i;
+    uint64_t b = pad_bound(host);
     {   // LARECOMP_LOG_PAD=1 (debugging a controller): the host buttons (SDL_GamepadButton bits) and what they become
         static int log_pad = -1;
         static uint32_t last_host;
@@ -73,6 +87,7 @@ static void recompute_pad(void) {
         if (log_pad && host != last_host) LOG("[input] pad host %#x -> switch %#llx\n", host, (unsigned long long)b);
         last_host = host;
     }
+    input_note_pressed((b & ~pad_buttons) | pad_bound(pressed));
     pad_buttons = b;
     if (!npads || host_test) { pad_lx = test_lx, pad_ly = test_ly, pad_rx = pad_ry = 0; return; }
     int32_t ax[4] = {0};  // each stick axis: the controller holding it furthest
@@ -118,6 +133,8 @@ static bool test_event(const SDL_Event *e) {
     case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP: return e->key.which == TEST_DEVICE;
     case SDL_EVENT_TEXT_INPUT: return e->text.windowID == TEST_DEVICE;
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN: case SDL_EVENT_GAMEPAD_BUTTON_UP: return e->gbutton.which == TEST_DEVICE;
+    case SDL_EVENT_MOUSE_MOTION: return e->motion.windowID == TEST_DEVICE;  // (tap: - a finger's, by its window)
+    case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP: return e->button.windowID == TEST_DEVICE;
     default: return false;
     }
 }
@@ -249,10 +266,13 @@ void input_handle_event(const SDL_Event *e) {
         break;
     case SDL_EVENT_GAMEPAD_REMOVED:
         pad_close(e->gdevice.which);
-        recompute_pad();
+        recompute_pad(0);
         break;
-    case SDL_EVENT_GAMEPAD_AXIS_MOTION: case SDL_EVENT_GAMEPAD_BUTTON_DOWN: case SDL_EVENT_GAMEPAD_BUTTON_UP:
-        recompute_pad();
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+        recompute_pad(e->gbutton.button < SDL_GAMEPAD_BUTTON_COUNT ? 1u << e->gbutton.button : 0);
+        break;
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION: case SDL_EVENT_GAMEPAD_BUTTON_UP:
+        recompute_pad(0);
         break;
     }
 }
@@ -270,8 +290,10 @@ static _Atomic int32_t script_lx, script_ly, script_rx, script_ry;
 // "frame:type:<text>" types <text> as real key events (down, text, up per character), through the overlay menu / name
 //   entry first like a player's typing; "{Escape}" (any SDL key name) presses that key. No ',' or ':' in <text>.
 // "frame:sdlpad:<button>:frames" / "frame:sdlkey:<key>:frames" hold a controller button / key as real events (down
-//   at frame, up `frames` later): they reach menus and the on-screen keyboard first, as a player's would.
+//   at frame, up `frames` later, 0: at once, a tap between two of the game's reads): they reach menus and the on-screen keyboard first, as a player's would.
 // "frame:shot:<name>" saves the window (game + menus) to build/<name>.png.
+// "frame:tap:<x>/<y>:frames" touches the menus at that share of the window (0..1) for `frames` (the mouse events a
+//   finger makes; not the touch controls).
 // LARECOMP_BIND_TEST="frame:pad|key:<input>:<host>,..." starts a rebind capture of <input> (bind_* name: a, zl,
 //   ls_up...) at that frame (the Controls tab shows it waiting) and presses <host> 90 frames later ("esc" cancels,
 //   "wait" lets it time out); "frame:reset:pad|key" resets to the defaults.
@@ -294,6 +316,28 @@ static void test_push(uint64_t frame, unsigned long start, unsigned long len, co
     }
     if (!strcmp(dev, "sdlkey")) {
         if (frame == start || frame == start + len) push_key(SDL_GetScancodeFromName(arg), SDL_KMOD_NONE, frame == start);
+        if (frame == start && !len) push_key(SDL_GetScancodeFromName(arg), SDL_KMOD_NONE, false);
+        return;
+    }
+    if (!strcmp(dev, "tap")) {  // "frame:tap:<x>/<y>:frames": a finger on the menus at that share of the window (0..1)
+        if (frame != start && frame != start + len) return;
+        int nw = 0;
+        SDL_Window **ws = SDL_GetWindows(&nw);
+        int ww = 0, wh = 0;
+        if (ws && nw > 0) SDL_GetWindowSize(ws[0], &ww, &wh);
+        SDL_free(ws);
+        float x = (float)atof(arg) * (float)ww, y = strchr(arg, '/') ? (float)atof(strchr(arg, '/') + 1) * (float)wh : 0;
+        if (frame == start) {
+            e.type = SDL_EVENT_MOUSE_MOTION;
+            e.motion.which = SDL_TOUCH_MOUSEID, e.motion.windowID = TEST_DEVICE, e.motion.x = x, e.motion.y = y;
+            SDL_PushEvent(&e);
+            memset(&e, 0, sizeof e);
+        }
+        e.type = frame == start ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+        e.button.which = SDL_TOUCH_MOUSEID, e.button.windowID = TEST_DEVICE, e.button.button = SDL_BUTTON_LEFT, e.button.down = frame == start;
+        e.button.clicks = 1, e.button.x = x, e.button.y = y;
+        SDL_PushEvent(&e);
+        LOG("[input] test: tap %s at %.0f,%.0f (%s)\n", arg, x, y, frame == start ? "down" : "up");
         return;
     }
     if (!strcmp(dev, "sdlpad")) {
@@ -302,6 +346,7 @@ static void test_push(uint64_t frame, unsigned long start, unsigned long len, co
         e.type = frame == start ? SDL_EVENT_GAMEPAD_BUTTON_DOWN : SDL_EVENT_GAMEPAD_BUTTON_UP;
         e.gbutton.which = TEST_DEVICE, e.gbutton.button = (Uint8)b, e.gbutton.down = frame == start;
         SDL_PushEvent(&e);
+        if (!len) e.type = SDL_EVENT_GAMEPAD_BUTTON_UP, e.gbutton.down = false, SDL_PushEvent(&e);
         return;
     }
     if (frame != start) return;
@@ -345,7 +390,7 @@ static void host_test_frame(uint64_t frame) {
             unsigned long start = 0, len = 10;
             char dev[8] = "", name[400] = "";
             if (sscanf(tok, "%lu:%7[a-z]:%399[^:]:%lu", &start, dev, name, &len) < 3) continue;
-            if (!strcmp(dev, "type") || !strcmp(dev, "sdlpad") || !strcmp(dev, "sdlkey") || !strcmp(dev, "shot")) {
+            if (!strcmp(dev, "type") || !strcmp(dev, "sdlpad") || !strcmp(dev, "sdlkey") || !strcmp(dev, "shot") || !strcmp(dev, "tap")) {
                 test_push(frame, start, len, dev, name);
                 continue;
             }
@@ -359,7 +404,7 @@ static void host_test_frame(uint64_t frame) {
         test_pad = padm;
         test_lx = sx, test_ly = sy;
         if (kch) recompute_keyboard();
-        if (pch) recompute_pad();
+        if (pch) recompute_pad(0);
     }
     if (bspec) {
         snprintf(buf, sizeof buf, "%s", bspec);
@@ -446,6 +491,10 @@ void input_frame(uint64_t frame) {
         }
         for (int i = 0; i < 16; i++) if (!strcmp(name, names[i])) b |= 1ull << i;
     }
+#ifdef __ANDROID__
+    extern void vk_nsr_dump_stick(int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry);
+    vk_nsr_dump_stick(&lx, &ly, &rx, &ry);  // (S2NSR's training pairs: what moves between them)
+#endif
     script_buttons = b;
     script_lx = lx;
     script_ly = ly;
@@ -495,6 +544,18 @@ static bool input_latch_on(void) {
     if (on < 0) on = getenv("LARECOMP_INPUT_LATCH") && atoi(getenv("LARECOMP_INPUT_LATCH")) != 0;
     return on;
 }
+// The presses since the last read, kept for this frame and the next one's reads (a frame's reads don't all come at once).
+extern uint64_t renderer_present_count(void);
+static uint64_t tap_held(bool menu) {
+    static int on = -1;
+    static _Atomic uint64_t held, until;
+    if (on < 0) on = !getenv("LARECOMP_TAP_HOLD") || atoi(getenv("LARECOMP_TAP_HOLD")) != 0;
+    uint64_t now = tap_new ? atomic_exchange(&tap_new, 0) : 0, frame = renderer_present_count();
+    if (now && SDL_GetTicks() - tap_at > 500) now = 0;  // (a loading screen's or a long freeze's: too late to matter)
+    if (!on || menu) { held = 0; return 0; }  // (the overlay menu has the controls: its presses aren't the game's)
+    if (now) { held = (frame < until ? held : 0) | now; until = frame + 2; }
+    return frame < until ? held : 0;
+}
 static void fill_state(Cpu *c) {
     uint8_t *s = (uint8_t *)(uintptr_t)c->x[0];
     uint32_t id = *(uint32_t *)(uintptr_t)c->x[1];
@@ -515,8 +576,8 @@ static void fill_state(Cpu *c) {
     bool menu = menu_input_captured();  // the overlay menu / name entry has the controls (typing there isn't for the game)
     bool latch = input_latch_on();
     uint64_t b = menu ? script_buttons : (latch ? latch_b : key_buttons | pad_buttons | TOUCH_BUTTONS) | script_buttons;
+    b |= tap_held(menu);
     {   // injected Plus: held for ~10 presented frames (the game polls several times per frame)
-        extern uint64_t renderer_present_count(void);
         static uint64_t until;
         if (g_inject_plus > 0) { until = renderer_present_count() + 10; g_inject_plus = 0; }
         if (renderer_present_count() < until) b |= 1ull << BTN_PLUS;

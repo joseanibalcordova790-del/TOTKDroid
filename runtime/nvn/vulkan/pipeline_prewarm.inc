@@ -230,6 +230,14 @@ static unsigned prewarm_parse_and_validate(const uint8_t *data, size_t size) {
     for (uint32_t i = 0; i < hdr.count; i++) {
         PwRecord rec;
         memcpy(&rec, payload + (size_t)i * sizeof(PwRecord), sizeof rec);
+        if (pipe_key_trims() && prewarm_valid_record(&rec)) {  // (recorded with the key untrimmed: two may be one now)
+            PipeKey k;
+            memset(&k, 0, sizeof k);
+            memcpy(&k.color, rec.baked, PW_BAKED_SIZE);
+            pipe_key_trim(&k);
+            memcpy(rec.baked, &k.color, PW_BAKED_SIZE);
+            if (pw_find_record(&rec, pw_record_hash(&rec)) >= 0) continue;
+        }
         if (!prewarm_valid_record(&rec) || pw_find_record(&rec, pw_record_hash(&rec)) >= 0) {
             prewarm_clear_records();
             return 0;
@@ -425,6 +433,7 @@ static void prewarm_tick(void) {
     for (size_t j = 0; j < prog_cache.capacity; j++) {
         Prog *pr = prog_cache.entries[j].object;
         if (!pr || atomic_load(&pr->state) != 1 || !pr->pw_id.vs_h || !pr->layout) continue;
+        if (stuck_shader(pr->code[1])) continue;  // (its build ran past the ceiling: not on the workers)
         for (uint16_t cur = pw_find_prog_head(pr->pw_id.vs_h); cur; cur = pw_next_plus_1[cur - 1]) {
             unsigned idx = (unsigned)(cur - 1);
             if (pw_attempted[idx]) continue;
