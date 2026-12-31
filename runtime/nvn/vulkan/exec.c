@@ -162,6 +162,14 @@ static __thread bool lt_presenta;  // (the thread whose [lite] lines these are)
 // (lite) every thread's retirements: the stretches gc_lock was held, gaps, the helper's compare (LARECOMP_GC_TRAMOS)
 static _Atomic uint64_t gct_max_ns, gct_ns, gct_n, gct_cede, gct_gcm_ns;
 static __thread uint64_t lt_retl_ns[GS_N];  // (this thread's waits for retire_lock)
+// LARECOMP_GC_MEDIR=1 (with LARECOMP_VK_LITE=1; off by default, not for timing A/Bs): what gcm compares that another
+// due entry compares too, and what sub() waits for. gm: every thread's retirements, in blocks of 256 B; lt_gm: this
+// thread's sub() waits.
+enum { GM_RET, GM_ENT, GM_REP, GM_CMP, GM_MRG, GM_UNI, GM_SUC, GM_SUC_UNI, GM_DES, GM_PAG, GM_CUENTA_NS, GM_K };
+enum { LG_N, LG_NS, LG_PLAN, LG_PASO, LG_FALTA, LG_TOTAL, LG_SIN, LG_SIN_NS, LG_K };
+static _Atomic uint64_t gm[GM_K];
+static __thread uint64_t lt_gm[LG_K];
+static bool gc_medir(void);
 // LARECOMP_GC_NOESPERA=1: vk_transient's retirement is skipped while another thread has gc_lock (gc_skip_ok)
 static __thread bool gc_skip_busy;    // (set around that one call)
 static __thread uint64_t lt_gc_salt;  // (retirements skipped)
@@ -3038,6 +3046,10 @@ static void lite_detail(double frame_ms, uint64_t dt_ns, double k, uint64_t cum_
     static uint64_t l_gct_ns, l_gct_n, l_gct_cede, l_gct_gcm, l_retl_ns[GS_N];
     uint64_t gctv_max = atomic_exchange(&gct_max_ns, 0), gctv_ns = atomic_load(&gct_ns), gctv_n = atomic_load(&gct_n),
              gctv_cede = atomic_load(&gct_cede), gctv_gcm = atomic_load(&gct_gcm_ns);
+    static uint64_t l_gm[GM_K], l_lg[LG_K];
+    uint64_t gmv[GM_K], dm[GM_K], dl[LG_K];
+    for (int i = 0; i < GM_K; i++) gmv[i] = atomic_load(&gm[i]), dm[i] = gmv[i] - l_gm[i];
+    for (int i = 0; i < LG_K; i++) dl[i] = lt_gm[i] - l_lg[i];
     lt_presenta = true;
     uint64_t ret_ns[LEC_VIAS][2], ret_n[LEC_VIAS][2];
     for (int v = 0; v < LEC_VIAS; v++)
@@ -3107,6 +3119,18 @@ static void lite_detail(double frame_ms, uint64_t dt_ns, double k, uint64_t cum_
             (gctv_n - l_gct_n) / nf, (gctv_cede - l_gct_cede) / nf, (gctv_gcm - l_gct_gcm) / k,
             (lt_retl_ns[GS_RETIRAR] - l_retl_ns[GS_RETIRAR]) / k, (lt_retl_ns[GS_FUSION] - l_retl_ns[GS_FUSION]) / k,
             (lt_retl_ns[GS_BACKS] - l_retl_ns[GS_BACKS]) / k, (lt_retl_ns[GS_OTRA] - l_retl_ns[GS_OTRA]) / k, tag);
+        if (gc_medir()) {
+            LOG("[lite-gc-medir] por frame: retiradas %.1f, entradas vencidas %.1f (repetidas %.1f) | KB a comparar %.0f, "
+                "uniendo identicas %.0f, unicos %.0f | KB con cambios segun gcm %.0f (unicos %.0f) | gcm %.0f MB/s | "
+                "desorden %llu | conteo %.2f ms (fuera de los tiempos)%s\n", dm[GM_RET] / nf, dm[GM_ENT] / nf, dm[GM_REP] / nf,
+                dm[GM_CMP] / 4.0 / nf, dm[GM_MRG] / 4.0 / nf, dm[GM_UNI] / 4.0 / nf, dm[GM_SUC] / 4.0 / nf,
+                dm[GM_SUC_UNI] / 4.0 / nf, gctv_gcm > l_gct_gcm ? dm[GM_PAG] * 4096e3 / (double)(gctv_gcm - l_gct_gcm) : 0.0,
+                (unsigned long long)dm[GM_DES], dm[GM_CUENTA_NS] / k, tag);
+            LOG("[lite-gc-medir-sub] esperas de sub() con retirada en curso %.2f/frame, ms/frame %.2f: hasta acabar la "
+                "comparacion %.2f, hasta pasar su envio %.2f | KB que hacian falta %.0f de %.0f | otras esperas %.2f/frame "
+                "%.2f ms/frame%s\n", dl[LG_N] / nf, dl[LG_NS] / k, dl[LG_PLAN] / k, dl[LG_PASO] / k, dl[LG_FALTA] / 4.0 / nf,
+                dl[LG_TOTAL] / 4.0 / nf, dl[LG_SIN] / nf, dl[LG_SIN_NS] / k, tag);
+        }
     }
     for (int i = 0; i < GS_N; i++) l_gs_ns[i] = lt_gs_ns[i], l_gs_n[i] = lt_gs_n[i];
     for (int i = 0; i < GV_N; i++) l_sy_ns[i] = lt_sy_ns[i], l_sy_n[i] = lt_sy_n[i];
@@ -3116,6 +3140,8 @@ static void lite_detail(double frame_ms, uint64_t dt_ns, double k, uint64_t cum_
     l_gc_marca = lt_gc_marca;
     l_gct_ns = gctv_ns, l_gct_n = gctv_n, l_gct_cede = gctv_cede, l_gct_gcm = gctv_gcm;
     memcpy(l_retl_ns, lt_retl_ns, sizeof l_retl_ns);
+    memcpy(l_gm, gmv, sizeof l_gm);
+    memcpy(l_lg, lt_gm, sizeof l_lg);
     memcpy(l_rw_ns, lt_rw_ns, sizeof l_rw_ns);
     memcpy(l_rw_n, lt_rw_n, sizeof l_rw_n);
     ready = true;
@@ -9311,6 +9337,31 @@ static void gc_retomar(void) {
     gc_take(GS_RETIRAR);
     if (lite) gc_tramo_t0 = SDL_GetTicksNS();
 }
+// (GC_MEDIR) The last retirement that had something due, submission by submission (the queue is in submission order):
+// when everything up to gm_linea[i].seq was back, and the blocks due up to there. Written by the retirement, read by a
+// sub() that waited for it, both under retire_lock (LARECOMP_GC_TRAMOS) or gc_lock.
+#define GM_SEQS 256
+static struct { uint64_t seq, t, blk; } gm_linea[GM_SEQS];
+static int gm_nlinea;
+static uint64_t gm_t_plan;          // (when that retirement's compare had ended)
+static _Atomic uint64_t gm_vuelta;  // (how many have been written)
+static void gm_apunta(uint64_t seq, uint64_t blk) {
+    if (gm_nlinea == GM_SEQS) gm_nlinea--;
+    gm_linea[gm_nlinea].seq = seq, gm_linea[gm_nlinea].t = SDL_GetTicksNS(), gm_linea[gm_nlinea].blk = blk;
+    gm_nlinea++;
+}
+// sub() had to wait from t0 for submission pide's copies (v0: gm_vuelta then). Locks held, before its own retirement.
+static void gm_espera(uint64_t pide, uint64_t t0, uint64_t v0) {
+    uint64_t t1 = SDL_GetTicksNS();
+    if (atomic_load(&gm_vuelta) == v0) { lt_gm[LG_SIN]++, lt_gm[LG_SIN_NS] += t1 - t0; return; }
+    uint64_t paso = 0, blk = 0;
+    for (int i = 0; i < gm_nlinea && gm_linea[i].seq <= pide; i++) paso = gm_linea[i].t, blk = gm_linea[i].blk;
+    uint64_t plan = gm_t_plan < t0 ? t0 : gm_t_plan > t1 ? t1 : gm_t_plan;
+    paso = paso < t0 ? t0 : paso > t1 ? t1 : paso;
+    lt_gm[LG_N]++, lt_gm[LG_NS] += t1 - t0, lt_gm[LG_PLAN] += plan - t0, lt_gm[LG_PASO] += paso - t0;
+    lt_gm[LG_FALTA] += blk, lt_gm[LG_TOTAL] += gm_nlinea ? gm_linea[gm_nlinea - 1].blk : 0;
+}
+static void gm_cuenta(GcBack *w, int n, uint64_t lagged, const uint8_t *limpias, uint32_t npag);
 // (lite) the guest ranges of the retirements, each tagged with its number
 typedef struct { uint64_t lo, hi; uint32_t gen; } RetRg;
 static RetRg *ret_rg;               // (under gc_lock)
@@ -9599,6 +9650,7 @@ static int gcm_plan(uint64_t lagged, bool suelta) {
         uint64_t now = SDL_GetTicksNS();
         lt_gcm += now - g0;
         atomic_fetch_add_explicit(&gct_gcm_ns, now - c0, memory_order_relaxed);
+        atomic_fetch_add_explicit(&gm[GM_PAG], gcm_npage, memory_order_relaxed);
     }
     if (suelta) gc_retomar();
     return 1;
@@ -9616,20 +9668,37 @@ static void gcopy_retire(uint64_t done) {
         lt_gc_marca++;
         return;
     }
-    bool partes = gc_tramos() > 0;
+    bool partes = gc_tramos() > 0, medir = gc_medir();
     if (!gc_skip_busy) {
         uint64_t t = lt_lock[LL_GC];
+        uint64_t gm_v0 = 0, gm_t0 = 0;
+        if (medir && gc_from_sub) gm_v0 = atomic_load(&gm_vuelta), gm_t0 = SDL_GetTicksNS();
         if (partes) retire_take(GS_RETIRAR);
         gc_take(GS_RETIRAR);
         if (lt_lock[LL_GC] != t) {
             int c = gc_from_sub ? LEC_VIAS : lec_via;
             lt_rw_ns[c] += lt_lock[LL_GC] - t, lt_rw_n[c]++;
+            if (gm_t0) gm_espera(done, gm_t0, gm_v0);
         }
     } else if (pthread_mutex_trylock(partes ? &retire_lock : &gc_lock)) {  // (whoever holds it is retiring; what's left goes at the next one)
         lt_gc_salt++;
         return;
     } else if (partes) gc_take(GS_RETIRAR);
     uint64_t paso = partes && gc_suelta_ok() ? gc_tramos() : 0, hecho = 0;
+    // (GC_MEDIR: a copy of the queue, counted once the locks are let go - outside every timer)
+    static __thread GcBack *gm_copia;
+    static __thread uint8_t *gm_lim;
+    static __thread int gm_cap;
+    static __thread uint32_t gm_lim_cap;
+    int gm_n = 0;
+    uint32_t gm_npag = 0;
+    if (medir && gc_nback) {
+        if (gc_nback > gm_cap) {
+            GcBack *c = realloc(gm_copia, (size_t)gc_nback * 2 * sizeof *c);
+            if (c) gm_copia = c, gm_cap = gc_nback * 2;
+        }
+        if (gc_nback <= gm_cap) gm_n = gc_nback, memcpy(gm_copia, gc_back, (size_t)gm_n * sizeof *gm_copia);
+    }
     if (lite) gc_tramo_t0 = SDL_GetTicksNS();
     uint64_t w0 = fm_on ? plat_now_ns() : 0;
     uint64_t r0 = lite ? SDL_GetTicksNS() : 0;
@@ -9637,10 +9706,16 @@ static void gcopy_retire(uint64_t done) {
     if (lec_on) lec_snap(0);
     int n0 = gc_nback;  // (gcm_clean covers these; entries appended in a gap are newer than done)
     int mt = gcm_plan(lagged, paso != 0);
+    uint64_t gm_tp = medir ? SDL_GetTicksNS() : 0, gm_seq = 0, gm_blk = 0;
     uint32_t pg = 0;  // (primera pagina de esta entrada en gcm_clean)
     int k = 0;
     for (int i = 0; i < gc_nback; i++) {
         if (gc_back[i].seq <= (gc_back[i].shadow ? lagged : done)) {  // (the plain copies' chunks are reused by done)
+            if (medir) {
+                if (!gm_blk) gm_nlinea = 0, gm_t_plan = gm_tp;
+                else if (gc_back[i].seq != gm_seq) gm_apunta(gm_seq, gm_blk);  // (the submission before is all back)
+                gm_seq = gc_back[i].seq, gm_blk += (gc_back[i].len + 255) / 256;
+            }
             if (!gc_back[i].shadow) {
                 if (fm_on) fm_plain += gc_back[i].len;
                 if (gc_back[i].pre) {
@@ -9696,6 +9771,7 @@ static void gcopy_retire(uint64_t done) {
         } else gc_back[k++] = gc_back[i];
     }
     gc_nback = k;
+    if (gm_blk) gm_apunta(gm_seq, gm_blk), atomic_fetch_add(&gm_vuelta, 1);
     if (lagged > atomic_load_explicit(&gc_hecho, memory_order_relaxed))
         atomic_store_explicit(&gc_hecho, lagged, memory_order_release);
     if (lec_on) lec_diff(0);
@@ -9711,8 +9787,16 @@ static void gcopy_retire(uint64_t done) {
         }
     }
     gc_tramo_fin();
+    if (gm_n && mt) {  // (after the timers: gcm_clean is the next retirement's once the locks are let go)
+        if (gcm_npage > gm_lim_cap) {
+            uint8_t *c = realloc(gm_lim, gcm_npage);
+            if (c) gm_lim = c, gm_lim_cap = gcm_npage;
+        }
+        if (gcm_npage <= gm_lim_cap) gm_npag = gcm_npage, memcpy(gm_lim, gcm_clean, gm_npag);
+    }
     pthread_mutex_unlock(&gc_lock);
     if (partes) pthread_mutex_unlock(&retire_lock);
+    if (gm_n) gm_cuenta(gm_copia, gm_n, lagged, gm_lim, gm_npag);
 }
 
 
@@ -9875,6 +9959,65 @@ static bool gc_suelta_ok(void) {
     static int fallback = -1;
     if (fallback < 0) fallback = getenv("LARECOMP_GCOPY_FALLBACK") && atoi(getenv("LARECOMP_GCOPY_FALLBACK"));
     return gc_tramos() && !fallback && !lec_on && gres_state == 1;
+}
+
+static bool gc_medir(void) {
+    static int on = -1, fallback;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_GC_MEDIR"), *f = getenv("LARECOMP_GCOPY_FALLBACK");
+        fallback = f && atoi(f);
+        on = e && atoi(e);
+        LOG("[gcopy] measurement of the retirement %s\n", on && lite && !fallback ? "on (LARECOMP_GC_MEDIR=1)" : "off");
+    }
+    return on && lite && !fallback && !lec_on && gres_state == 1;
+}
+
+// (GC_MEDIR) blocks [a, b) set in bm: how many weren't
+static uint64_t gm_bits(uint64_t *bm, uint64_t a, uint64_t b) {
+    uint64_t nuevos = 0;
+    for (; a < b; a++)
+        if (!(bm[a >> 6] >> (a & 63) & 1)) bm[a >> 6] |= 1ull << (a & 63), nuevos++;
+    return nuevos;
+}
+static int gm_orden(const void *pa, const void *pb) {
+    const GcBack *a = pa, *b = pb;
+    if (a->src != b->src) return a->src < b->src ? -1 : 1;
+    if (a->shadow != b->shadow) return a->shadow < b->shadow ? -1 : 1;
+    if (a->addr != b->addr) return a->addr < b->addr ? -1 : 1;
+    return a->len < b->len ? -1 : a->len > b->len;
+}
+// (GC_MEDIR, no lock held) One retirement's due arena entries, from the copy w of the queue as it found it (pointers
+// are only compared here, never read through). limpias: gcm's verdict on the npag whole pages it compared.
+static void gm_cuenta(GcBack *w, int n, uint64_t lagged, const uint8_t *limpias, uint32_t npag) {
+    static __thread uint64_t *bm;
+    uint64_t t0 = SDL_GetTicksNS(), palabras = (ga_size / 256 + 63) / 64, v[GM_K] = {0}, antes = 0;
+    if (!bm && !(bm = malloc((size_t)palabras * 2 * sizeof *bm))) return;
+    memset(bm, 0, (size_t)palabras * 2 * sizeof *bm);  // (ga_size is fixed once the arena exists)
+    int m = 0;
+    uint32_t pg = 0;
+    for (int i = 0; i < n; i++) {
+        GcBack e = w[i];
+        if (e.seq < antes) v[GM_DES]++;
+        antes = e.seq;
+        if (!e.shadow || e.seq > lagged) continue;
+        uint64_t off = (uint64_t)(e.src - ga_ptr), a = off / 256, b = (off + e.len + 255) / 256;
+        if (off >= ga_size || e.len > ga_size - off) continue;
+        v[GM_ENT]++, v[GM_CMP] += b - a, v[GM_UNI] += gm_bits(bm, a, b);
+        if (e.len >= 4096) {  // (gcm_plan's pages, in its order)
+            for (uint32_t p = 0; p < e.len / 4096; p++, pg++)
+                if (pg < npag && !limpias[pg]) v[GM_SUC] += 16, v[GM_SUC_UNI] += gm_bits(bm + palabras, a + p * 16ull, a + p * 16ull + 16);
+        }
+        w[m++] = e;
+    }
+    qsort(w, (size_t)m, sizeof *w, gm_orden);
+    for (int i = 0; i < m; i++) {
+        if (i && !gm_orden(&w[i - 1], &w[i])) v[GM_REP]++;
+        else v[GM_MRG] += (w[i].len + 255) / 256;
+    }
+    if (m) v[GM_RET] = 1;
+    v[GM_CUENTA_NS] = SDL_GetTicksNS() - t0;
+    for (int i = 0; i < GM_K; i++)
+        if (v[i]) atomic_fetch_add_explicit(&gm[i], v[i], memory_order_relaxed);
 }
 
 // A copy's place in the arena's ring (~0: none - too big, or the ring went round within one submission)
