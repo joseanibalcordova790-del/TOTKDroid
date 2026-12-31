@@ -1,0 +1,104 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: APK variant to build
+        type: choice
+        required: true
+        default: debug
+        options:
+          - debug
+          - release
+          - both
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ inputs.build_type }} APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Check out source and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install pinned Android build tools
+        run: |
+          sdkmanager --install "platforms;android-36"
+          sdkmanager --install "ndk;30.0.16248370"
+          sdkmanager --install "cmake;3.30.4"
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+
+      - name: Build FFmpeg dependencies
+        env:
+          ANDROID_NDK_LINUX: /usr/local/lib/android/sdk/ndk/30.0.16248370
+        run: bash android/deps/build_ffmpeg.sh
+
+      - name: Build native dependencies
+        run: bash android/deps/build_deps.sh
+
+      - name: Use the fixed signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_B64 }}
+        run: |
+          test -n "$KEYSTORE_B64" || { echo "error: falta el secreto DEBUG_KEYSTORE_B64" >&2; exit 1; }
+          d="${ANDROID_USER_HOME:-$HOME/.android}"
+          mkdir -p "$d"
+          echo "$KEYSTORE_B64" | base64 -d > "$d/debug.keystore"
+
+      - name: Build APK variant(s)
+        working-directory: android/totkrecompandroid
+        env:
+          BUILD_TYPE: ${{ inputs.build_type }}
+        run: |
+          chmod +x gradlew
+          case "$BUILD_TYPE" in
+            debug)
+              ./gradlew --no-daemon assembleDebug -PtotkLsfg=false
+              ;;
+            release)
+              ./gradlew --no-daemon assembleRelease -PtotkLsfg=false
+              ;;
+            both)
+              ./gradlew --no-daemon assembleDebug assembleRelease -PtotkLsfg=false
+              ;;
+            *)
+              echo "Unsupported build type: $BUILD_TYPE" >&2
+              exit 2
+              ;;
+          esac
+
+      - name: Show the APK certificate
+        run: |
+          bt=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          for a in android/totkrecompandroid/app/build/outputs/apk/*/*.apk; do
+            "$bt"/apksigner verify --print-certs "$a" | grep SHA-256 || true
+          done
+
+      - name: Upload APK artifact(s)
+        uses: actions/upload-artifact@v4
+        with:
+          name: totkrecomp-${{ inputs.build_type }}-${{ github.run_number }}
+          path: |
+            android/totkrecompandroid/app/build/outputs/apk/debug/*.apk
+            android/totkrecompandroid/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 14
